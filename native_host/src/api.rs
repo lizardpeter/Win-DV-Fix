@@ -814,7 +814,9 @@ fn route_http(
                 "batch_query",
                 "atomic_batch",
                 "delete_graph",
-                "plugins"
+                "plugins",
+                "running",
+                "cancel"
             ],
             "atomic_batch": true,
             "snapshot_batch": true,
@@ -827,6 +829,25 @@ fn route_http(
             json_response(200, json!({"graphs": catalog.list()}))
         }
         ("GET", "/v1/overview") => overview_response(catalog),
+        // What is running and what is queued, read from the scheduler alone: it takes no graph lock, so it answers while a graph
+        // is stuck. (The overview also gathers every graph's statistics and waited on the stuck graph with everything else.)
+        ("GET", "/v1/running") => running_response(),
+        ("POST", "/v1/cancel") => {
+            if scope != AuthScope::ReadWrite {
+                return error_response(403, "read_only_token", "write scope required");
+            }
+            let id = match serde_json::from_slice::<JsonValue>(&request.body).ok().and_then(|v| v.get("id").and_then(JsonValue::as_u64)) {
+                Some(id) => id,
+                None => return error_response(400, "invalid_request", "body: {\"id\": <the id /v1/running shows>}"),
+            };
+            let running = crate::query_scheduler::cancel(id);
+            let waiting = !running && crate::query_scheduler::cancel_waiting(id);
+            if running || waiting {
+                json_response(200, json!({"id": id, "cancelled": if running { "running" } else { "waiting" }}))
+            } else {
+                error_response(404, "no_such_query", "no running or waiting query has this id")
+            }
+        }
         ("POST", "/v1/query") => {
             let payload: QueryRequest = match parse_json(&request.body) {
                 Ok(v) => v,
@@ -996,6 +1017,32 @@ fn redact_query_for_dashboard(query: &str) -> String {
         }
     }
     out
+}
+
+fn running_response() -> HttpResponse {
+    const PREVIEW: usize = 400;
+    let preview = |query: &str| -> String {
+        let redacted = redact_query_for_dashboard(query);
+        let mut p: String = redacted.chars().take(PREVIEW).collect();
+        if redacted.chars().count() > PREVIEW { p.push('…'); }
+        p
+    };
+    let mode = |m: crate::query_scheduler::QueryMode| if m == crate::query_scheduler::QueryMode::Write { "write" } else { "read" };
+    let running: Vec<JsonValue> = crate::query_scheduler::snapshot_running().into_iter().map(|e| json!({
+        "id": e.id, "graph": e.graph_name, "mode": mode(e.mode), "received_at": e.received_at,
+        "elapsed_ms": u64::try_from(e.start.elapsed().as_millis()).unwrap_or(u64::MAX), "query": preview(&e.query)
+    })).collect();
+    let waiting: Vec<JsonValue> = crate::query_scheduler::snapshot_waiting().into_iter().map(|e| json!({
+        "id": e.id, "graph": e.graph_name, "mode": mode(e.mode), "received_at": e.received_at,
+        "waited_ms": u64::try_from(e.enqueued.elapsed().as_millis()).unwrap_or(u64::MAX), "query": preview(&e.query)
+    })).collect();
+    let plugin_calls = crate::plugin_host::get().map(|h| h.calls_in_progress()).unwrap_or_default();
+    json_response(200, json!({
+        "running": running, "waiting": waiting, "plugin_calls": plugin_calls,
+        "default_read_timeout_ms": crate::native_config::builtin_default_timeout(false),
+        "default_write_timeout_ms": crate::native_config::builtin_default_timeout(true),
+        "queue_wait_limit_ms": crate::native_config::queue_wait_limit().map(|d| d.as_millis() as u64)
+    }))
 }
 
 fn overview_response(catalog: &GraphCatalog) -> HttpResponse {
@@ -1620,6 +1667,20 @@ fn openapi_document() -> JsonValue {
                     "responses": {
                         "200": {"description": "Storage, graph cardinality, memory, and live query activity"}
                     }
+                }
+            },
+            "/v1/running": {
+                "get": {
+                    "operationId": "getRunningQueries",
+                    "description": "The queries and plug-in calls now running or queued, with their ids, graph, mode and elapsed time. Takes no graph lock: it answers while a graph is stuck.",
+                    "responses": {"200": {"description": "Running and waiting queries, plug-in calls in progress, and the default deadlines"}}
+                }
+            },
+            "/v1/cancel": {
+                "post": {
+                    "operationId": "cancelQuery",
+                    "description": "Stop a running or queued query by the id /v1/running shows. Write scope.",
+                    "responses": {"200": {"description": "The query was marked cancelled"}, "404": {"description": "No running or waiting query has this id"}}
                 }
             },
             "/v1/query": {

@@ -138,7 +138,31 @@ pub fn effective_timeout(
     if state.timeout > 0 && !is_write {
         return Ok(Some(state.timeout as u64));
     }
-    Ok(None)
+    // Nothing configured: no query runs without a deadline. An unbounded read holds index publication for as long as it runs,
+    // and a write that reaches commit then waits for it while every later query of the graph queues behind the write: one
+    // endless query froze a whole graph (2026-12-20). Set the variable to 0 to run without one.
+    Ok(builtin_default_timeout(is_write))
+}
+
+/// The deadline a query gets when the TIMEOUT settings give none: FALKORDB_DEFAULT_READ_TIMEOUT_MS (120 s) for a read,
+/// FALKORDB_DEFAULT_WRITE_TIMEOUT_MS (600 s) for a write. 0 means none.
+pub fn builtin_default_timeout(is_write: bool) -> Option<u64> {
+    static READ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static WRITE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let from_env = |name: &str, fallback: u64| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(fallback);
+    let ms = if is_write {
+        *WRITE.get_or_init(|| from_env("FALKORDB_DEFAULT_WRITE_TIMEOUT_MS", 600_000))
+    } else {
+        *READ.get_or_init(|| from_env("FALKORDB_DEFAULT_READ_TIMEOUT_MS", 120_000))
+    };
+    (ms > 0).then_some(ms)
+}
+
+/// How long a query may wait in the scheduler's queue before it is refused: FALKORDB_QUEUE_WAIT_MS (120 s). 0 means no limit.
+pub fn queue_wait_limit() -> Option<std::time::Duration> {
+    static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *WAIT.get_or_init(|| std::env::var("FALKORDB_QUEUE_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(120_000));
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
 }
 
 pub fn get(name: &str) -> Result<ConfigValue, String> {
@@ -379,6 +403,14 @@ mod tests {
         set_many(&[("TIMEOUT_MAX".into(), "10".into())]).unwrap();
         assert!(effective_timeout(Some(11), false).is_err());
         set_many(&[("TIMEOUT_MAX".into(), "0".into())]).unwrap();
+    }
+
+    #[test]
+    fn no_query_runs_without_a_deadline_by_default() {
+        // nothing configured: a read and a write still get one (the stall of 2026-12-20 was one query with none)
+        assert_eq!(builtin_default_timeout(false), Some(120_000));
+        assert_eq!(builtin_default_timeout(true), Some(600_000));
+        assert!(queue_wait_limit().is_some());
     }
 
     #[test]

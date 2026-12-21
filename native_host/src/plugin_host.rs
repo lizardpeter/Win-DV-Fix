@@ -129,6 +129,9 @@ pub struct PluginHost {
     engine: Engine,
     plugins: Mutex<HashMap<String, Arc<Loaded>>>,
     live: Mutex<HashMap<(String, String), Arc<Mutex<Option<Live>>>>>,
+    /// the calls now waiting for or running in an instance: (id, plug-in, function, graph, since, running). Read by
+    /// `calls_in_progress` for /v1/running; this lock is held only to push, flip and remove an entry.
+    calls: Mutex<Vec<(u64, String, String, String, Instant, bool)>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -195,6 +198,7 @@ impl PluginHost {
             engine,
             plugins: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Vec::new()),
             stop,
         };
         host.restore()?;
@@ -413,12 +417,26 @@ impl PluginHost {
             .entry((plugin.to_string(), graph_name.to_string()))
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone();
-        let mut guard = slot.lock();
+        // One call at a time runs in an instance. The wait for it is the call's own time limit: it used to be unbounded, so
+        // every call queued silently behind one that never returned (2026-12-20). Both waiting and running calls are listed.
+        let limit_ms = timeout_ms.unwrap_or(DEFAULT_CALL_TIMEOUT_MS).clamp(1, MAX_CALL_TIMEOUT_MS);
+        static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let call_id = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.calls.lock().push((call_id, plugin.to_string(), function.to_string(), graph_name.to_string(), Instant::now(), false));
+        struct Listed<'a>(&'a Mutex<Vec<(u64, String, String, String, Instant, bool)>>, u64);
+        impl Drop for Listed<'_> { fn drop(&mut self) { self.0.lock().retain(|c| c.0 != self.1); } }
+        let _listed = Listed(&self.calls, call_id);
+        let Some(mut guard) = slot.try_lock_for(std::time::Duration::from_millis(limit_ms)) else {
+            let ahead = self.calls.lock().iter().find(|c| c.5 && c.1 == plugin && c.3 == graph_name)
+                .map(|c| format!("{}.{} (running {} s)", c.1, c.2, c.4.elapsed().as_secs())).unwrap_or_else(|| "another call".to_string());
+            return Err(format!("the plug-in call waited {} s for {ahead} on graph {graph_name} and was not started", limit_ms / 1000));
+        };
+        if let Some(c) = self.calls.lock().iter_mut().find(|c| c.0 == call_id) { c.4 = Instant::now(); c.5 = true; }
         if guard.is_none() {
             *guard = Some(self.instantiate(&loaded, graph_name)?);
         }
         let started = Instant::now();
-        let deadline_ticks = (timeout_ms.unwrap_or(DEFAULT_CALL_TIMEOUT_MS).clamp(1, MAX_CALL_TIMEOUT_MS) / TICK.as_millis() as u64).max(1);
+        let deadline_ticks = (limit_ms / TICK.as_millis() as u64).max(1);
         let result = {
             let live = guard.as_mut().expect("instance");
             live.store.data_mut().graph = graph;
@@ -445,6 +463,14 @@ impl PluginHost {
 }
 
 impl PluginHost {
+    /// The calls waiting for or running in an instance, for /v1/running. Takes no instance lock.
+    pub fn calls_in_progress(&self) -> Vec<JsonValue> {
+        self.calls.lock().iter().map(|c| json!({
+            "id": c.0, "plugin": c.1, "function": c.2, "graph": c.3,
+            "state": if c.5 { "running" } else { "waiting" }, "elapsed_ms": c.4.elapsed().as_millis() as u64
+        })).collect()
+    }
+
     /// a plug-in's page: api_ui({"path"}) -> {"kind": "html"|"js"|"css"|"svg"|"text", "body"}. Called with no graph and
     /// read-only scope: a page shell carries no data.
     pub fn ui(&self, plugin: &str, path: &str) -> Result<(String, Vec<u8>), String> {

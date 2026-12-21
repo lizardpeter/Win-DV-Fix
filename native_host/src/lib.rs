@@ -177,13 +177,41 @@ impl WriteEscalation for ReadOnlyEscalation {
 struct PrelockedWriteEscalation {
     publication: Arc<RwLock<()>>,
     held: std::cell::RefCell<Option<parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, ()>>>,
+    /// when the write's own deadline falls: the wait for readers ends there, and at a cancel
+    deadline: Option<std::time::Instant>,
+}
+
+/// Take index publication exclusively, waiting for in-flight readers no longer than the deadline and no longer than a cancel
+/// of this request. The wait used to be unbounded: a write at commit behind one endless read never returned, and held the
+/// graph's single writer slot while it waited (2026-12-20).
+fn publication_exclusive(
+    publication: &Arc<RwLock<()>>,
+    deadline: Option<std::time::Instant>,
+) -> Result<parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, ()>, String> {
+    let cancel = graph::cancel::current();
+    let began = std::time::Instant::now();
+    loop {
+        if let Some(guard) = publication.try_write_arc_for(std::time::Duration::from_millis(50)) {
+            return Ok(guard);
+        }
+        if cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("Query cancelled".to_string());
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(format!(
+                "Query timed out: the write waited {} ms for running reads of this graph to finish before it could commit; nothing was written",
+                began.elapsed().as_millis()
+            ));
+        }
+    }
 }
 
 impl PrelockedWriteEscalation {
-    fn new(publication: &Arc<RwLock<()>>) -> Self {
+    fn new(publication: &Arc<RwLock<()>>, timeout_ms: Option<u64>) -> Self {
         Self {
             publication: Arc::clone(publication),
             held: std::cell::RefCell::new(None),
+            deadline: timeout_ms.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms)),
         }
     }
 
@@ -196,7 +224,7 @@ impl WriteEscalation for PrelockedWriteEscalation {
     fn upgrade_to_write(&self) -> Result<(), String> {
         let mut held = self.held.borrow_mut();
         if held.is_none() {
-            *held = Some(self.publication.write_arc());
+            *held = Some(publication_exclusive(&self.publication, self.deadline)?);
         }
         Ok(())
     }
@@ -777,7 +805,10 @@ impl NativeGraph {
     ) -> Result<(), String> {
         // Constraint changes can build or validate against the shared index;
         // keep snapshot readers out of it until this commits or rolls back.
-        let _publication = self.index_publication.write();
+        let _publication = publication_exclusive(
+            &self.index_publication,
+            native_config::builtin_default_timeout(true).map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms)),
+        )?;
         let private = host_guard
             .write()
             .ok_or_else(|| "native host: another MVCC write is in progress".to_string())?;
@@ -989,7 +1020,7 @@ impl NativeGraph {
             .write()
             .ok_or_else(|| "native host: another MVCC write is in progress".to_string())?;
 
-        let escalation = PrelockedWriteEscalation::new(&self.index_publication);
+        let escalation = PrelockedWriteEscalation::new(&self.index_publication, timeout_ms);
         let runtime = Runtime::new(
             Arc::clone(&private),
             parameters,
@@ -1141,7 +1172,7 @@ impl NativeGraph {
             .write()
             .ok_or_else(|| "native host: another MVCC write is in progress".to_string())?;
 
-        let escalation = PrelockedWriteEscalation::new(&self.index_publication);
+        let escalation = PrelockedWriteEscalation::new(&self.index_publication, timeout_ms);
         let runtime = Runtime::new(
             Arc::clone(&private),
             parameters,
@@ -1303,7 +1334,7 @@ impl NativeGraph {
         let private = host_guard
             .write()
             .ok_or_else(|| "native host: another MVCC write is in progress".to_string())?;
-        let escalation = PrelockedWriteEscalation::new(&self.index_publication);
+        let escalation = PrelockedWriteEscalation::new(&self.index_publication, timeout_ms);
         let mut effects: Option<EffectsBuffer> = None;
         let mut outputs = Vec::with_capacity(cyphers.len());
         let mut modified_any = false;
@@ -1593,4 +1624,61 @@ fn capture_output(
         stats: OutputStats::from(&result.stats),
         graph_version,
     })
+}
+#[cfg(test)]
+mod stall_tests {
+    //! The stall of 2026-12-20: one read that never ended held index publication; a write that reached commit waited for it
+    //! with no limit while holding the graph's writer slot; every later query of the graph queued behind the write.
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_commit_lock_wait_ends_at_the_deadline() {
+        let publication = Arc::new(RwLock::new(()));
+        let reader = publication.read_arc();     // a read that does not end
+        let began = Instant::now();
+        let got = publication_exclusive(&publication, Some(Instant::now() + Duration::from_millis(300)));
+        assert!(got.is_err_and(|e| e.contains("timed out") && e.contains("nothing was written")));
+        assert!(began.elapsed() < Duration::from_secs(3), "it returned at its deadline, not when the reader ended");
+        drop(reader);
+        assert!(publication_exclusive(&publication, Some(Instant::now() + Duration::from_millis(300))).is_ok());
+    }
+
+    #[test]
+    fn the_commit_lock_wait_ends_at_a_cancel() {
+        let publication = Arc::new(RwLock::new(()));
+        let _reader = publication.read_arc();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let outer = graph::cancel::set(Some(Arc::clone(&flag)));
+        let setter = { let flag = Arc::clone(&flag); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(150)); flag.store(true, std::sync::atomic::Ordering::Relaxed); }) };
+        let began = Instant::now();
+        let got = publication_exclusive(&publication, None);     // no deadline at all: only the cancel ends it
+        graph::cancel::set(outer);
+        setter.join().unwrap();
+        assert!(got.is_err_and(|e| e.contains("cancelled")));
+        assert!(began.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_write_behind_an_endless_read_fails_and_the_graph_goes_on_answering() {
+        crate::init_engine_for_tests();
+        let g = NativeGraph::new("stall_test_graph");
+        g.query("CREATE INDEX FOR (a:A) ON (a.v)").unwrap();
+        g.query("CREATE (:A {v: 1})").unwrap();
+        let reader = g.index_publication.read_arc();     // stands for a read that never finishes
+        let began = Instant::now();
+        let write = g.execute_write("CREATE (:A {v: 2})", Some(400));
+        let waited = began.elapsed();
+        assert!(waited < Duration::from_secs(5), "the write returned ({waited:?}) instead of waiting for the read for ever");
+        let e = write.err().expect("the write cannot commit while the read holds index publication: it must fail, not wait");
+        assert!(e.contains("timed out") && e.contains("nothing was written"), "{e}");
+        assert!(waited >= Duration::from_millis(350), "it did wait for the read up to its deadline ({waited:?})");
+        // whatever the write did, the graph still answers reads and the next write
+        let rows = g.query_read_only("MATCH (a:A) RETURN count(a)").unwrap();
+        let _ = rows;
+        drop(reader);
+        g.query("CREATE (:A {v: 3})").unwrap();
+        let after = g.query_read_only("MATCH (a:A) RETURN count(a)").unwrap();
+        let _ = after;
+    }
 }

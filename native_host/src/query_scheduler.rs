@@ -1,8 +1,8 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        LazyLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, LazyLock,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -20,6 +20,7 @@ pub enum QueryMode {
 #[derive(Debug, Clone)]
 pub struct RunningQueryInfo {
     pub id: u64,
+    pub mode: QueryMode,
     pub received_at: i64,
     pub graph_name: String,
     pub query: String,
@@ -29,6 +30,7 @@ pub struct RunningQueryInfo {
 #[derive(Debug, Clone)]
 pub struct WaitingQueryInfo {
     pub id: u64,
+    pub mode: QueryMode,
     pub received_at: i64,
     pub graph_name: String,
     pub query: String,
@@ -39,6 +41,8 @@ pub struct WaitingQueryInfo {
 struct RunningTicket {
     info: RunningQueryInfo,
     mode: QueryMode,
+    /// set by `cancel`: the query stops at its next deadline check, or while it waits for the commit lock
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +59,7 @@ struct WaitingTicket {
 struct SchedulerState {
     running: Vec<RunningTicket>,
     waiting: VecDeque<WaitingTicket>,
+    cancelled_waiters: Vec<u64>,
 }
 
 struct Scheduler {
@@ -153,21 +158,46 @@ fn next_eligible_waiter_index(state: &SchedulerState) -> Option<usize> {
 
 fn start_ticket(state: &mut SchedulerState, ticket: WaitingTicket) -> QueryPermit {
     let id = ticket.id;
+    let cancel = Arc::new(AtomicBool::new(false));
+    // the engine's Runtime built on this thread reads the flag (graph::cancel); the permit's drop restores what was there
+    let outer = graph::cancel::set(Some(Arc::clone(&cancel)));
     state.running.push(RunningTicket {
         mode: ticket.mode,
+        cancel,
         info: RunningQueryInfo {
             id,
+            mode: ticket.mode,
             received_at: ticket.received_at,
             graph_name: ticket.graph_name,
             query: ticket.query,
             start: Instant::now(),
         },
     });
-    QueryPermit { id }
+    QueryPermit { id, outer }
 }
 
 pub struct QueryPermit {
     id: u64,
+    /// the cancel flag this thread carried before the permit (a plug-in call's host query runs inside no other permit: None)
+    outer: Option<Arc<AtomicBool>>,
+}
+
+/// Ask a running query to stop. True if a running query has this id. The query ends with "Query cancelled" at its next
+/// deadline check or while it waits for the commit lock; a waiting query is removed from the queue by `cancel_waiting`.
+pub fn cancel(id: u64) -> bool {
+    let state = SCHEDULER.state.lock();
+    match state.running.iter().find(|entry| entry.info.id == id) {
+        Some(entry) => { entry.cancel.store(true, Ordering::Relaxed); true }
+        None => false,
+    }
+}
+
+/// Mark a waiting query cancelled: its `acquire` returns an error at its next wake.
+pub fn cancel_waiting(id: u64) -> bool {
+    let mut state = SCHEDULER.state.lock();
+    let found = state.waiting.iter().any(|entry| entry.id == id);
+    if found { state.cancelled_waiters.push(id); SCHEDULER.available.notify_all(); }
+    found
 }
 
 impl QueryPermit {
@@ -207,6 +237,8 @@ impl QueryPermit {
         }
 
         state.waiting.push_back(ticket);
+        // A queued query waits no longer than the limit: it used to wait for ever behind a writer that never finished.
+        let give_up = native_config::queue_wait_limit().map(|d| enqueued + d);
 
         loop {
             let next = next_eligible_waiter_index(&state);
@@ -221,7 +253,27 @@ impl QueryPermit {
                 SCHEDULER.available.notify_all();
                 return Ok(permit);
             }
-            SCHEDULER.available.wait(&mut state);
+            if let Some(pos) = state.cancelled_waiters.iter().position(|c| *c == id) {
+                state.cancelled_waiters.swap_remove(pos);
+                state.waiting.retain(|entry| entry.id != id);
+                SCHEDULER.available.notify_all();
+                return Err("Query cancelled while it waited in the queue".to_string());
+            }
+            match give_up {
+                None => SCHEDULER.available.wait(&mut state),
+                Some(at) => {
+                    if Instant::now() >= at {
+                        state.waiting.retain(|entry| entry.id != id);
+                        let blocker = state.running.iter().find(|entry| entry.info.graph_name == graph_name && entry.mode == QueryMode::Write)
+                            .or_else(|| state.running.first())
+                            .map(|entry| format!("query {} on {} ({:?}, running {} s)", entry.info.id, entry.info.graph_name, entry.mode, entry.info.start.elapsed().as_secs()))
+                            .unwrap_or_else(|| "no running query".to_string());
+                        SCHEDULER.available.notify_all();
+                        return Err(format!("Query refused: it waited {} s in the queue behind {blocker}", enqueued.elapsed().as_secs()));
+                    }
+                    SCHEDULER.available.wait_until(&mut state, at);
+                }
+            }
         }
     }
 }
@@ -236,6 +288,7 @@ impl Drop for QueryPermit {
         {
             state.running.swap_remove(pos);
         }
+        graph::cancel::set(self.outer.take());
         SCHEDULER.available.notify_all();
     }
 }
@@ -258,6 +311,7 @@ pub fn snapshot_waiting() -> Vec<WaitingQueryInfo> {
         .iter()
         .map(|entry| WaitingQueryInfo {
             id: entry.id,
+            mode: entry.mode,
             received_at: entry.received_at,
             graph_name: entry.graph_name.clone(),
             query: entry.query.clone(),
@@ -284,8 +338,10 @@ mod tests {
     fn running(id: u64, graph: &str, mode: QueryMode) -> RunningTicket {
         RunningTicket {
             mode,
+            cancel: Arc::new(AtomicBool::new(false)),
             info: RunningQueryInfo {
                 id,
+                mode,
                 received_at: 0,
                 graph_name: graph.to_string(),
                 query: format!("q{id}"),
@@ -343,5 +399,33 @@ mod tests {
         if worker_limit() > state.running.len() {
             assert!(ticket_is_eligible(&state, 0, &state.waiting[0]));
         }
+    }
+
+    #[test]
+    fn a_running_query_carries_a_cancel_flag_and_cancel_sets_it() {
+        let permit = QueryPermit::acquire("t_cancel_running", "MATCH (n) RETURN n", QueryMode::Read).unwrap();
+        let flag = graph::cancel::current().expect("the permit puts a cancel flag on its thread");
+        assert!(!flag.load(Ordering::Relaxed));
+        let id = snapshot_running().into_iter().find(|q| q.graph_name == "t_cancel_running").unwrap().id;
+        assert!(cancel(id));
+        assert!(flag.load(Ordering::Relaxed));
+        drop(permit);
+        assert!(graph::cancel::current().is_none(), "the flag leaves the thread with the permit");
+        assert!(!cancel(id), "a finished query is no longer there to cancel");
+    }
+
+    #[test]
+    fn a_waiting_query_can_be_cancelled_out_of_the_queue() {
+        let holder = QueryPermit::acquire("t_cancel_waiting", "CREATE (n)", QueryMode::Write).unwrap();
+        let waiter = std::thread::spawn(|| QueryPermit::acquire("t_cancel_waiting", "CREATE (m)", QueryMode::Write).map(|_| ()));
+        let id = loop {
+            if let Some(w) = snapshot_waiting().into_iter().find(|q| q.graph_name == "t_cancel_waiting") { break w.id; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(cancel_waiting(id));
+        let got = waiter.join().unwrap();
+        assert!(got.is_err_and(|e| e.contains("cancelled")), "the queued writer returns an error instead of waiting on");
+        assert!(snapshot_waiting().iter().all(|q| q.graph_name != "t_cancel_waiting"));
+        drop(holder);
     }
 }

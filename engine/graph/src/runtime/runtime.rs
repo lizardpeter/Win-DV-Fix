@@ -197,6 +197,8 @@ pub struct Runtime<'a> {
     pub profile_child_time: Cell<Duration>,
     /// Optional deadline for query timeout enforcement.
     pub deadline: Option<Instant>,
+    /// Set by the host to stop this query at its next deadline check (see `crate::cancel`).
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Maximum memory (bytes) a single query may consume. 0 = unlimited.
     pub mem_capacity: i64,
     /// Function pointer to read the current thread's net memory usage.
@@ -465,6 +467,7 @@ impl<'a> Runtime<'a> {
             profile_data: RefCell::new(HashMap::new()),
             profile_child_time: Cell::new(Duration::ZERO),
             deadline: timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
+            cancel: crate::cancel::current(),
             mem_capacity,
             current_usage_fn,
             _marker: PhantomData,
@@ -475,6 +478,11 @@ impl<'a> Runtime<'a> {
     /// Returns `Err("Query timed out")` if the deadline has passed.
     #[inline]
     pub fn check_timeout(&self) -> Result<(), String> {
+        if let Some(flag) = &self.cancel
+            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err("Query cancelled".to_string());
+        }
         if let Some(deadline) = self.deadline
             && Instant::now() >= deadline
         {

@@ -331,7 +331,12 @@ $PortableProc = Start-Process -FilePath (Join-Path $Stage "server.exe") `
     -RedirectStandardError $RuntimeStderr `
     -PassThru
 try {
-    Start-Sleep -Milliseconds 750
+    # Wait for the data directory instead of sleeping a fixed time: on a busy build machine the server took longer than
+    # 750 ms to reach the point where it creates it, and the check failed with a correct server (2026-12-21).
+    $Deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not $PortableProc.HasExited -and -not (Test-Path $RuntimeSmokeDir) -and [DateTime]::UtcNow -lt $Deadline) {
+        Start-Sleep -Milliseconds 100
+    }
     if ($PortableProc.HasExited) {
         $ErrText = if (Test-Path $RuntimeStderr) { Get-Content $RuntimeStderr -Raw } else { "" }
         throw "Portable runtime smoke exited unexpectedly: $ErrText"
@@ -443,7 +448,11 @@ $RuntimeProc = Start-Process -FilePath $RuntimeExe `
     -RedirectStandardError $RuntimeStderr `
     -PassThru
 try {
-    Start-Sleep -Milliseconds 750
+    # wait for the data directory rather than a fixed time (see the portable smoke above)
+    $Deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not $RuntimeProc.HasExited -and -not (Test-Path (Join-Path $RuntimeStateRoot "data")) -and [DateTime]::UtcNow -lt $Deadline) {
+        Start-Sleep -Milliseconds 100
+    }
     if ($RuntimeProc.HasExited) {
         $ErrText = if (Test-Path $RuntimeStderr) { Get-Content $RuntimeStderr -Raw } else { "" }
         throw "Default-portable runtime smoke exited unexpectedly: $ErrText"
@@ -507,7 +516,11 @@ $MigrationProc = Start-Process -FilePath $RuntimeExe `
     -RedirectStandardError $MigrationStderr `
     -PassThru
 try {
-    Start-Sleep -Milliseconds 750
+    # wait for the data directory rather than a fixed time (see the portable smoke above)
+    $Deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not $MigrationProc.HasExited -and -not (Test-Path (Join-Path $RuntimeStateRoot "data")) -and [DateTime]::UtcNow -lt $Deadline) {
+        Start-Sleep -Milliseconds 100
+    }
     if ($MigrationProc.HasExited) {
         $ErrText = if (Test-Path $MigrationStderr) { Get-Content $MigrationStderr -Raw } else { "" }
         throw "Legacy portable migration smoke exited unexpectedly: $ErrText"

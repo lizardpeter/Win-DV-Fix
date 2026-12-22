@@ -180,7 +180,8 @@ impl MvccGraph {
         new_graph.borrow_mut().fold_oversized_deltas();
 
         // Use an immutable borrow here: `set_indexer_graph` only publishes
-        // `new_graph` into the indexers' own `Mutex`-guarded fields. Holding
+        // `new_graph` and its index views into the indexers' own synchronized
+        // fields. Holding
         // a mutable borrow across this call previously created a race with
         // the background index population thread, which fetches this same
         // graph reference from the indexer and immediately calls `.borrow()`
@@ -192,7 +193,9 @@ impl MvccGraph {
         self.write.store(false, Ordering::Release);
     }
 
+    /// Give the writer's claim back; the version it built is discarded with everything it did to the shared indexes.
     pub fn rollback(&self) {
+        self.graph.borrow().abort_index_change();
         self.write.store(false, Ordering::Release);
     }
 }

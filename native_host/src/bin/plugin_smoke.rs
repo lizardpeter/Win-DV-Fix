@@ -41,7 +41,7 @@ fn main() {
         check("a read-only call cannot write", ro.output.get("error").is_some(), ro.output.to_string());
         let rw = host.call("kweb", "write_probe", "smoke", Some(g.clone()), true, &json!({"n": 2}), None).expect("call");
         check("a write call writes atomically", rw.output["committed"] == json!(true), rw.output.to_string());
-        let n = g.query_read_only("MATCH (p:PluginProbe) RETURN count(p)").expect("count").rows[0][0].clone();
+        let n = g.query_read_only("MATCH (p:PluginProbe) RETURN count(p)").expect("count").rows()[0][0].clone();
         check("the write is in the graph", n == "1" || n == "Int(1)", n);
 
         // a missing graph is not created by a read call

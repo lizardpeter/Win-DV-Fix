@@ -24,8 +24,9 @@
 //! holding the GIL and waiting for the write lock.
 //!
 //! Escalation is **idempotent** and **sticky**: once a writer, a query stays one
-//! until it ends, so everything after the first mutation — including reads of the
-//! shared, non-MVCC index — sees an exclusively locked graph.
+//! until it ends. In the native host the writer slot keeps other *writers* out; readers
+//! go on reading the last committed version, whose index views are frozen with it
+//! (see `index::store`).
 
 /// The one thing a query plan can ask its host to do: become a writer.
 ///

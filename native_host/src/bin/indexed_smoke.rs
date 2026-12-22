@@ -7,7 +7,7 @@ fn must_query(graph: &NativeGraph, q: &str) -> Result<falkordb_native_host::Quer
 }
 
 fn joined_rows(out: &falkordb_native_host::QueryOutput) -> String {
-    out.rows.iter().flatten().cloned().collect::<Vec<_>>().join(" | ")
+    out.rows().iter().flatten().cloned().collect::<Vec<_>>().join(" | ")
 }
 
 fn require_contains(
@@ -50,14 +50,14 @@ fn main() -> Result<(), String> {
         &graph,
         "MATCH (n:Idx) WHERE n.age >= 15 AND n.age <= 25 RETURN n.name",
     )?;
-    if out.rows.len() != 1 {
-        return Err(format!("range index expected 1 row, got {:?}", out.rows));
+    if out.rows().len() != 1 {
+        return Err(format!("range index expected 1 row, got {:?}", out.rows()));
     }
     require_contains(&out, "beta", "range index")?;
 
     let out = must_query(&graph, "MATCH (n:Idx) WHERE n.name = 'gamma' RETURN n.age")?;
-    if out.rows.len() != 1 {
-        return Err(format!("string range index expected 1 row, got {:?}", out.rows));
+    if out.rows().len() != 1 {
+        return Err(format!("string range index expected 1 row, got {:?}", out.rows()));
     }
     require_contains(&out, "30", "string equality index")?;
 
@@ -65,8 +65,8 @@ fn main() -> Result<(), String> {
         &graph,
         "CALL db.idx.fulltext.queryNodes('Idx','hello') YIELD node, score RETURN node.name, score ORDER BY node.name",
     )?;
-    if out.rows.len() != 2 {
-        return Err(format!("fulltext node expected 2 rows, got {:?}", out.rows));
+    if out.rows().len() != 2 {
+        return Err(format!("fulltext node expected 2 rows, got {:?}", out.rows()));
     }
     require_contains(&out, "alpha", "fulltext node")?;
     require_contains(&out, "beta", "fulltext node")?;
@@ -75,8 +75,8 @@ fn main() -> Result<(), String> {
         &graph,
         "CALL db.idx.vector.queryNodes('Idx','emb',1,vecf32([0.1,0.1])) YIELD node, score RETURN node.name, score",
     )?;
-    if out.rows.len() != 1 {
-        return Err(format!("vector node expected 1 row, got {:?}", out.rows));
+    if out.rows().len() != 1 {
+        return Err(format!("vector node expected 1 row, got {:?}", out.rows()));
     }
     require_contains(&out, "alpha", "vector node")?;
 
@@ -84,8 +84,8 @@ fn main() -> Result<(), String> {
         &graph,
         "MATCH ()-[r:EIdx]->() WHERE r.weight >= 10 RETURN r.text",
     )?;
-    if out.rows.len() != 1 {
-        return Err(format!("edge range expected 1 row, got {:?}", out.rows));
+    if out.rows().len() != 1 {
+        return Err(format!("edge range expected 1 row, got {:?}", out.rows()));
     }
     require_contains(&out, "slow link", "edge range")?;
 
@@ -93,8 +93,8 @@ fn main() -> Result<(), String> {
         &graph,
         "CALL db.idx.fulltext.queryRelationships('EIdx','fast') YIELD relationship, score RETURN relationship.text, score",
     )?;
-    if out.rows.len() != 1 {
-        return Err(format!("edge fulltext expected 1 row, got {:?}", out.rows));
+    if out.rows().len() != 1 {
+        return Err(format!("edge fulltext expected 1 row, got {:?}", out.rows()));
     }
     require_contains(&out, "fast link", "edge fulltext")?;
 
@@ -102,8 +102,8 @@ fn main() -> Result<(), String> {
         &graph,
         "CALL db.idx.vector.queryRelationships('EIdx','emb',1,vecf32([9.9,9.9])) YIELD relationship, score RETURN relationship.text, score",
     )?;
-    if out.rows.len() != 1 {
-        return Err(format!("edge vector expected 1 row, got {:?}", out.rows));
+    if out.rows().len() != 1 {
+        return Err(format!("edge vector expected 1 row, got {:?}", out.rows()));
     }
     require_contains(&out, "slow link", "edge vector")?;
 
@@ -135,8 +135,8 @@ fn main() -> Result<(), String> {
 
     must_query(&graph, "MATCH (n:Idx {name:'gamma'}) DETACH DELETE n")?;
     let out = must_query(&graph, "MATCH (n:Idx) WHERE n.name='gamma' RETURN n")?;
-    if !out.rows.is_empty() {
-        return Err(format!("deleted indexed node still returned: {:?}", out.rows));
+    if !out.rows().is_empty() {
+        return Err(format!("deleted indexed node still returned: {:?}", out.rows()));
     }
 
     println!("NATIVE_CYPHER_INDEX_INTEGRATION_PASS");
@@ -288,8 +288,8 @@ fn main() -> Result<(), String> {
             &recovered,
             "MATCH (n:Checkpoint) RETURN n.id ORDER BY n.id",
         )?;
-        if out.rows.len() != 2 {
-            return Err(format!("checkpoint recovery expected 2 rows, got {:?}", out.rows));
+        if out.rows().len() != 2 {
+            return Err(format!("checkpoint recovery expected 2 rows, got {:?}", out.rows()));
         }
         require_contains(&out, "1", "checkpoint pre-snapshot row")?;
         require_contains(&out, "2", "checkpoint post-snapshot WAL row")?;
@@ -407,10 +407,10 @@ fn main() -> Result<(), String> {
             &reopened,
             "MATCH (n:Migrated) RETURN n.id ORDER BY n.id",
         )?;
-        if out.rows.len() != 2 {
+        if out.rows().len() != 2 {
             return Err(format!(
                 "upstream payload -> native WAL restart expected 2 rows, got {:?}",
-                out.rows
+                out.rows()
             ));
         }
         require_contains(&out, "7", "imported upstream row after native restart")?;

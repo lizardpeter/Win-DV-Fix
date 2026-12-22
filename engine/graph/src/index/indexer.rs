@@ -38,13 +38,24 @@
 //!
 //! # Concurrency
 //!
-//! Read-side queries (`query`, `fulltext_query`, `is_label_indexed`, ...)
-//! `load()` the current map snapshot without locking. Schema mutations
-//! (`create_index`, `drop_index`, ...) publish a new map via clone-and-swap
-//! while holding `write_lock`; per-document mutations (`commit`, ...) call
-//! `&self` methods on the internally-synchronized RediSearch spec.
-//! Background population uses `write_lock` to avoid racing with
-//! per-transaction commit calls and schema changes.
+//! There is one *working copy* of the indexes, shared by every version of a
+//! graph, and each version has a frozen *view* of it.
+//!
+//! * Reads (`query`, `fulltext_query`, `is_label_indexed`, ...) use the view of
+//!   the version they run on. Nothing changes a view under them, so a reader
+//!   takes no lock a writer holds, and a writer waits for no reader.
+//! * A write changes the working copy (`commit`, `create_index`, ...), and the
+//!   version it is building sees its own changes at once. Its first change
+//!   opens a *change* (`begin_change`), which remembers the working copy as it
+//!   was. Committing the version freezes the working copy as that version's view
+//!   (`settle`); rolling back puts the working copy back (`abort_change`).
+//! * Background population also adds to the working copy, from the latest
+//!   committed version, and waits while a write's change is open: otherwise a
+//!   batch could put an entity's committed values over the ones the write has
+//!   just indexed. When a label is complete, the committed version's view of it
+//!   is replaced, so the index comes into use without a write.
+//!
+//! `write_lock` serializes everything that touches the working copy.
 
 use std::{
     collections::HashMap,
@@ -145,12 +156,22 @@ impl IndexOptions {
     }
 }
 
+/// The working copy before a write's first change: the map, and what each index in it held.
+struct Change {
+    map: Arc<HashMap<Arc<String>, Arc<Index>>>,
+    contents: Vec<(Arc<Index>, super::IndexContents)>,
+}
+
 #[derive(Default, Clone)]
 pub struct Indexer {
-    /// Lock-free snapshot of the per-label indexes. Readers `load()` the
-    /// current map; schema mutations clone the map, modify the copy (via
+    /// The working copy. Schema mutations clone the map, modify the copy (via
     /// [`Index::clone_for_update`]), and `store()` it under `write_lock`.
     index: Arc<ArcSwap<HashMap<Arc<String>, Arc<Index>>>>,
+    /// This version's frozen view of the working copy. A clone of the indexer (a population job's) shares it; the indexer
+    /// of a new graph version gets its own (`fork`).
+    view: Arc<ArcSwap<HashMap<Arc<String>, Arc<Index>>>>,
+    /// The working copy as it was before the open write's first change to it.
+    change: Arc<Mutex<Option<Change>>>,
     /// Serializes map mutations and background index population batches with
     /// write-path `commit_index` calls so they never run concurrently.
     write_lock: Arc<Mutex<()>>,
@@ -164,6 +185,87 @@ unsafe impl Send for Indexer {}
 unsafe impl Sync for Indexer {}
 
 impl Indexer {
+    /// The indexer of a new graph version: the same working copy, and a view of its own that starts as this one's.
+    #[must_use]
+    pub fn fork(&self) -> Self {
+        Self { view: Arc::new(ArcSwap::new(self.view.load_full())), ..self.clone() }
+    }
+
+    /// Remember the working copy before this write changes it. Caller holds `write_lock`; a no-op once a change is open.
+    fn begin_change(&self) {
+        let mut change = self.change.lock();
+        if change.is_none() {
+            let map = self.index.load_full();
+            let contents = map.values().map(|index| (Arc::clone(index), index.contents())).collect();
+            *change = Some(Change { map, contents });
+        }
+    }
+
+    /// True while a write has changed the working copy and has neither committed nor rolled back.
+    #[must_use]
+    pub fn change_is_open(&self) -> bool {
+        self.change.lock().is_some()
+    }
+
+    /// Publish this version: its view becomes the working copy as it now stands, the open change is over, and `graph` (if
+    /// given) is the version population reads from now on. One step under `write_lock`: a population batch between the
+    /// first two and the last would read the previous version and put its values over this one's.
+    pub fn settle(&self, graph: Option<Arc<AtomicRefCell<Graph>>>) {
+        let _guard = self.write_lock.lock();
+        self.view.store(Arc::new(
+            self.index.load().iter().map(|(label, index)| (Arc::clone(label), Arc::new(index.frozen()))).collect(),
+        ));
+        *self.change.lock() = None;
+        if graph.is_some() {
+            self.graph.store(graph);
+        }
+    }
+
+    /// True while a population job of the working copy has not finished.
+    #[must_use]
+    pub fn is_populating(&self) -> bool {
+        self.index.load().values().any(|index| index.pending_count() > 0)
+    }
+
+    /// Undo the open write's changes to the working copy, its index definitions included.
+    pub fn abort_change(&self) {
+        let _guard = self.write_lock.lock();
+        if let Some(was) = self.change.lock().take() {
+            for (index, contents) in &was.contents {
+                index.restore_contents(contents);
+            }
+            self.index.store(was.map);
+        }
+    }
+
+    /// Bring this version's view of these labels up to the working copy. Caller holds `write_lock`.
+    fn refresh_view<'a>(&self, labels: impl Iterator<Item = &'a Arc<String>>) {
+        let head = self.index.load();
+        let mut view = (*self.view.load_full()).clone();
+        for label in labels {
+            match head.get(label) {
+                Some(index) => view.insert(Arc::clone(label), Arc::new(index.frozen())),
+                None => view.remove(label),
+            };
+        }
+        self.view.store(Arc::new(view));
+    }
+
+    /// A population job has completed `label`: the committed version (this indexer) starts using it. Caller holds
+    /// `write_lock`, and no change is open.
+    pub fn use_populated(&self, label: &Arc<String>) {
+        self.refresh_view(std::iter::once(label));
+    }
+
+    /// Add documents from background or recovery population, which is no write's change.
+    pub fn populate(&self, label: &Arc<String>, docs: Vec<Document>) {
+        if let Some(index) = self.index.load().get(label) {
+            for mut doc in docs {
+                index.add_document(&mut doc);
+            }
+        }
+    }
+
     #[must_use]
     pub fn has_indices(&self) -> bool {
         !self.index.load().is_empty()
@@ -192,6 +294,7 @@ impl Indexer {
         // the batch to flush docs built against a stale field set into
         // the freshly recreated rs_idx — corrupting HNSW state.
         let _guard = self.write_lock.lock();
+        self.begin_change();
         let map = self.index.load_full();
 
         let (language, stopwords, field_options, vector_options) = match options {
@@ -379,6 +482,7 @@ impl Indexer {
         index_type: &IndexType,
         total: u64,
     ) -> Option<(usize, usize)> {
+        self.begin_change();
         let map = self.index.load_full();
         let mut index = map.get(label)?.clone_for_update();
         let before = index.index_count();
@@ -428,6 +532,7 @@ impl Indexer {
         &self,
         label: &Arc<String>,
     ) {
+        self.begin_change();
         let map = self.index.load_full();
         if !map.contains_key(label) {
             return;
@@ -457,7 +562,7 @@ impl Indexer {
         field: &Arc<String>,
         index_type: &IndexType,
     ) -> bool {
-        if let Some(index) = self.index.load().get(label)
+        if let Some(index) = self.view.load().get(label)
             && index.is_operational()
         {
             return index.has_field_with_type(field, index_type);
@@ -471,7 +576,7 @@ impl Indexer {
         label: &Arc<String>,
         field: &Arc<String>,
     ) -> bool {
-        if let Some(index) = self.index.load().get(label)
+        if let Some(index) = self.view.load().get(label)
             && index.is_operational()
         {
             return index.contains_field(field);
@@ -479,14 +584,16 @@ impl Indexer {
         false
     }
 
+    /// `first`: the caller needs only this many entities, those of the lowest keys (highest if true). See [`Index::query`].
     #[must_use]
     pub fn query(
         &self,
         label: &Arc<String>,
         query: IndexQuery<Value>,
+        first: Option<(usize, bool)>,
     ) -> IdIter {
-        if let Some(index) = self.index.load().get(label) {
-            return index.query(query);
+        if let Some(index) = self.view.load().get(label) {
+            return index.query(query, first);
         }
         IndexResultsIter::empty()
     }
@@ -499,7 +606,7 @@ impl Indexer {
         label: &Arc<String>,
         query: IndexQuery<Value>,
     ) -> super::EdgeTripleIter {
-        if let Some(index) = self.index.load().get(label) {
+        if let Some(index) = self.view.load().get(label) {
             return index.query_edges(query);
         }
         super::EdgeTripleIter::empty()
@@ -510,7 +617,7 @@ impl Indexer {
         label: &Arc<String>,
         query: &str,
     ) -> Result<ScoredIdIter, String> {
-        if let Some(index) = self.index.load().get(label) {
+        if let Some(index) = self.view.load().get(label) {
             return index.fulltext_query(query);
         }
         Ok(IndexResultsIter::empty_scored())
@@ -524,7 +631,7 @@ impl Indexer {
         label: &Arc<String>,
         query: &str,
     ) -> Result<super::ScoredEdgeTripleIter, String> {
-        if let Some(index) = self.index.load().get(label) {
+        if let Some(index) = self.view.load().get(label) {
             return index.fulltext_query_edges(query);
         }
         Ok(super::ScoredEdgeTripleIter::empty())
@@ -545,7 +652,7 @@ impl Indexer {
         vector: Arc<thin_vec::ThinVec<f32>>,
         k: usize,
     ) -> Result<VectorScoredIdIter, String> {
-        if let Some(index) = self.index.load().get(label) {
+        if let Some(index) = self.view.load().get(label) {
             return index.vector_query(field, vector, k);
         }
         Ok(VectorScoredIdIter::empty(vector))
@@ -560,7 +667,7 @@ impl Indexer {
         vector: Arc<thin_vec::ThinVec<f32>>,
         k: usize,
     ) -> Result<VectorScoredEdgeTripleIter, String> {
-        if let Some(index) = self.index.load().get(label) {
+        if let Some(index) = self.view.load().get(label) {
             return index.vector_query_edges(field, vector, k);
         }
         Ok(VectorScoredEdgeTripleIter::empty(vector))
@@ -580,7 +687,7 @@ impl Indexer {
         label: &Arc<String>,
         attr: &Arc<String>,
     ) -> Option<String> {
-        let guard = self.index.load();
+        let guard = self.view.load();
         let index = guard.get(label)?;
         let fields = index.get_fields(attr)?;
         for field in fields {
@@ -603,7 +710,7 @@ impl Indexer {
         label: &Arc<String>,
         attr: &Arc<String>,
     ) -> Option<u64> {
-        let guard = self.index.load();
+        let guard = self.view.load();
         let index = guard.get(label)?;
         let fields = index.get_fields(attr)?;
         for field in fields {
@@ -721,7 +828,7 @@ impl Indexer {
         &self,
         label: &Arc<String>,
     ) -> bool {
-        if let Some(index) = self.index.load().get(label) {
+        if let Some(index) = self.view.load().get(label) {
             return index.pending_count() == 0;
         }
         false
@@ -732,6 +839,8 @@ impl Indexer {
         add_docs: &mut HashMap<Arc<String>, Vec<Document>>,
         remove_docs: &mut HashMap<Arc<String>, RoaringTreemap>,
     ) {
+        self.begin_change();
+        let touched: Vec<Arc<String>> = add_docs.keys().chain(remove_docs.keys()).cloned().collect();
         let index = self.index.load();
         for (label, add_docs) in add_docs {
             let Some(index) = index.get(label) else {
@@ -749,6 +858,7 @@ impl Indexer {
                 index.delete_document(id);
             }
         }
+        self.refresh_view(touched.iter());
     }
 
     /// Edge-index variant of `commit`: adds documents built with
@@ -762,6 +872,8 @@ impl Indexer {
         add_docs: &mut HashMap<Arc<String>, Vec<Document>>,
         remove_docs: &mut HashMap<Arc<String>, std::collections::HashMap<u64, (u64, u64)>>,
     ) {
+        self.begin_change();
+        let touched: Vec<Arc<String>> = add_docs.keys().chain(remove_docs.keys()).cloned().collect();
         let index = self.index.load();
         for (label, add_docs) in add_docs {
             let Some(index) = index.get(label) else {
@@ -780,6 +892,7 @@ impl Indexer {
             }
             edges.clear();
         }
+        self.refresh_view(touched.iter());
     }
 
     #[must_use]
@@ -809,13 +922,15 @@ impl Indexer {
     pub fn index_info(&self) -> Vec<IndexInfo> {
         // Lock-free snapshot: safe to call from a BGSAVE fork child even if
         // the parent's writer thread was mid-commit at fork time.
+        let working = self.index.load();
         let mut infos: Vec<IndexInfo> = self
-            .index
+            .view
             .load()
             .iter()
             .filter(|(_, index)| !index.is_empty())
             .map(|(label, index)| {
-                let (progress, total) = index.progress();
+                // how far a population has come is the working copy's; whether the index is in use is the view's
+                let (progress, total) = working.get(label).unwrap_or(index).progress();
                 IndexInfo {
                     label: label.clone(),
                     pending: index.pending_count(),
@@ -896,6 +1011,7 @@ impl Indexer {
         &self,
         label: &Arc<String>,
     ) -> Result<(), String> {
+        self.begin_change();
         let map = self.index.load_full();
         if let Some(index) = map.get(label) {
             let mut index = index.clone_for_update();
@@ -905,20 +1021,6 @@ impl Indexer {
             self.index.store(Arc::new(new_map));
         }
         Ok(())
-    }
-
-    /// Only touches the `Indexer`'s own lock-free `graph` slot, so this takes
-    /// `&self` deliberately: it must be callable while the caller holds only
-    /// an immutable borrow of the enclosing `Graph` (see
-    /// `Graph::set_indexer_graph`), so that background index population
-    /// (which also just needs an immutable borrow of the committed graph)
-    /// never races with this call and panics with "already mutably
-    /// borrowed".
-    pub fn set_graph(
-        &self,
-        graph: Arc<AtomicRefCell<Graph>>,
-    ) {
-        self.graph.store(Some(graph));
     }
 
     #[must_use]

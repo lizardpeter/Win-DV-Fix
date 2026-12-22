@@ -46,6 +46,8 @@ pub struct NodeByIndexScanOp<'a> {
     /// verified post-hoc, since the index only filters on the primary. Computed
     /// once; folded into each row's iterator as a `filter`.
     extra_labels: Option<Vec<Arc<String>>>,
+    /// The first keys of the range are enough: how many rows, and from which end (`Runtime::first_keys_enough`).
+    first: Option<(usize, bool)>,
     /// Holds the parent batch being expanded and the per-row node iterators, and
     /// performs the shared pack-and-gather emit.
     emitter: BatchedResultEmitter<'a, NodeId>,
@@ -60,8 +62,7 @@ impl<'a> NodeByIndexScanOp<'a> {
         index: &'a Arc<String>,
         query: &'a IndexQuery<QueryExpr<Variable>>,
         idx: NodeIdx<Dyn<IR>>,
-        // Kept in the signature, unused for now: see the emitter below.
-        _record_cap: Option<usize>,
+        first: Option<(usize, bool)>,
     ) -> Self {
         let extra_labels = if node_pattern.labels.len() > 1 {
             Some(node_pattern.labels.iter().skip(1).cloned().collect())
@@ -75,6 +76,7 @@ impl<'a> NodeByIndexScanOp<'a> {
             index,
             query,
             extra_labels,
+            first,
             // `None`, and not for want of a win: capping this measured
             // `LIMIT 10` at 240,138 instructions against 1,079,312, a 4.5x
             // saving on a full batch packed and discarded.
@@ -306,7 +308,7 @@ impl<'a> Iterator for NodeByIndexScanOp<'a> {
                 // (e.g. non-indexable value types), fall back to a
                 // label scan.
                 let base: Box<dyn Iterator<Item = NodeId>> = if Self::can_utilize_index(&q) {
-                    Box::new(self.runtime.g.borrow().get_indexed_nodes(self.index, q))
+                    Box::new(self.runtime.g.borrow().get_indexed_nodes(self.index, q, self.first))
                 } else {
                     Box::new(
                         self.runtime

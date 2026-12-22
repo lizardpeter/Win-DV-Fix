@@ -81,17 +81,7 @@ impl Wal {
                     .max(floor_sequence.saturating_add(1))
             });
 
-        // Do not use append(true) here. On Windows that can open the file
-        // with FILE_APPEND_DATA semantics but without the access required by
-        // SetEndOfFile, causing checkpoint compaction (set_len(0)) to fail
-        // with ERROR_ACCESS_DENIED. Every append path below explicitly seeks
-        // to EOF while holding the WAL mutex, so read+write is sufficient and
-        // preserves ordered append behavior.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| format!("open WAL {}: {e}", path.display()))?;
+        let file = open_log(&path)?;
 
         Ok((
             Self {
@@ -146,8 +136,14 @@ impl Wal {
     /// Drop all WAL frames through `sequence` after a checkpoint containing
     /// those mutations is durable. New frames continue with absolute sequence
     /// numbers, so a crash before or after truncation is unambiguous.
+    ///
+    /// Frames after `sequence` are kept: writes go on while a checkpoint is
+    /// written, and those are in no checkpoint yet.
     pub fn reset_after(&self, sequence: u64) -> Result<(), String> {
         let mut state = self.state.lock();
+        if state.next_sequence > sequence.saturating_add(1) {
+            return self.keep_frames_after(&mut state, sequence);
+        }
         state
             .file
             .set_len(0)
@@ -170,6 +166,42 @@ impl Wal {
         Ok(())
     }
 
+    /// Replace the log with its frames after `sequence`. They are written to a file beside it and synced, which then takes
+    /// the log's name in one step: after a crash at any point the log is either the old one or the new one, and recovery
+    /// accepts both (the old one overlaps the checkpoint).
+    fn keep_frames_after(&self, state: &mut WalState, sequence: u64) -> Result<(), String> {
+        let at = |what: &str, e: std::io::Error| format!("{what} while compacting WAL {}: {e}", self.path.display());
+        let kept: Vec<WalRecord> = read_records_and_repair_tail(&self.path, state.floor_sequence)?
+            .into_iter()
+            .filter(|record| record.sequence > sequence)
+            .collect();
+        let expected = state.next_sequence - sequence - 1;
+        if kept.len() as u64 != expected {
+            return Err(format!("WAL {} holds {} frames after sequence {sequence}, not {expected}; left as it is", self.path.display(), kept.len()));
+        }
+
+        let tail_path = self.path.with_extension("wal-tail");
+        {
+            let mut tail = File::create(&tail_path).map_err(|e| at("create", e))?;
+            for record in &kept {
+                tail.write_all(&frame(record.sequence, &record.key, &record.payload)).map_err(|e| at("write", e))?;
+            }
+            tail.sync_all().map_err(|e| at("sync", e))?;
+        }
+        // Windows does not replace a file that is open: this handle moves to the new file for the moment of the rename
+        state.file = File::open(&tail_path).map_err(|e| at("open", e))?;
+        let renamed = std::fs::rename(&tail_path, &self.path).map_err(|e| at("replace", e));
+        // whichever file has the name now is the log
+        state.file = open_log(&self.path)?;
+        renamed?;
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::snapshot::sync_dir(parent).map_err(|e| at("sync the directory", e))?;
+        }
+        state.floor_sequence = sequence;
+        state.last_error = None;
+        Ok(())
+    }
+
     pub fn append_payload(
         &self,
         key: &[u8],
@@ -186,19 +218,8 @@ impl Wal {
             .seek(SeekFrom::End(0))
             .map_err(|e| format!("WAL seek failed: {e}"))?;
 
-        let crc = frame_crc(sequence, key, payload);
-        let mut header = Vec::with_capacity(HEADER_LEN);
-        header.extend_from_slice(MAGIC);
-        header.extend_from_slice(&WAL_VERSION.to_le_bytes());
-        header.extend_from_slice(&sequence.to_le_bytes());
-        header.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        header.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        header.extend_from_slice(&crc.to_le_bytes());
-
         let result = (|| -> std::io::Result<()> {
-            state.file.write_all(&header)?;
-            state.file.write_all(key)?;
-            state.file.write_all(payload)?;
+            state.file.write_all(&frame(sequence, key, payload))?;
             state.file.flush()?;
             state.file.sync_data()?;
             Ok(())
@@ -240,19 +261,8 @@ impl ReplicationSink for Wal {
             }
         };
 
-        let crc = frame_crc(sequence, key, payload);
-        let mut header = Vec::with_capacity(HEADER_LEN);
-        header.extend_from_slice(MAGIC);
-        header.extend_from_slice(&WAL_VERSION.to_le_bytes());
-        header.extend_from_slice(&sequence.to_le_bytes());
-        header.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        header.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        header.extend_from_slice(&crc.to_le_bytes());
-
         let result = (|| -> std::io::Result<()> {
-            state.file.write_all(&header)?;
-            state.file.write_all(key)?;
-            state.file.write_all(payload)?;
+            state.file.write_all(&frame(sequence, key, payload))?;
             state.file.flush()?;
             // This is the durability boundary. NativeGraph does not publish the
             // new MVCC graph Arc until this succeeds.
@@ -270,6 +280,27 @@ impl ReplicationSink for Wal {
 
         state.next_sequence = sequence.saturating_add(1);
     }
+}
+
+/// One log record as it is stored.
+fn frame(sequence: u64, key: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + key.len() + payload.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&WAL_VERSION.to_le_bytes());
+    out.extend_from_slice(&sequence.to_le_bytes());
+    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&frame_crc(sequence, key, payload).to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Not append(true): on Windows that can open the file with FILE_APPEND_DATA semantics but without the access SetEndOfFile
+/// needs, and checkpoint compaction (set_len(0)) fails with ERROR_ACCESS_DENIED. Every append seeks to EOF under the WAL
+/// mutex, so read+write is enough and appends stay in order.
+fn open_log(path: &Path) -> Result<File, String> {
+    OpenOptions::new().read(true).write(true).open(path).map_err(|e| format!("open WAL {}: {e}", path.display()))
 }
 
 fn frame_crc(
@@ -467,6 +498,28 @@ mod tests {
         out.extend_from_slice(key);
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn compaction_keeps_the_frames_written_after_the_checkpoint() {
+        let path = std::env::temp_dir().join(format!("fdb-wal-keep-{}.wal", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (wal, _) = Wal::open(&path).unwrap();
+        for i in 1..=5u8 {
+            wal.append_payload(b"g", &[i; 40]).unwrap();
+        }
+        wal.reset_after(3).unwrap();
+        wal.append_payload(b"g", &[6; 40]).unwrap();
+        assert_eq!(wal.last_sequence(), 6);
+        drop(wal);
+        let (wal, records) = Wal::open_after(&path, 3).unwrap();
+        assert_eq!(records.iter().map(|r| (r.sequence, r.payload[0])).collect::<Vec<_>>(), [(4, 4), (5, 5), (6, 6)]);
+        wal.reset_after(6).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "nothing after the checkpoint: an empty log");
+        wal.append_payload(b"g", &[7; 40]).unwrap();
+        drop(wal);
+        assert_eq!(Wal::open_after(&path, 6).unwrap().1[0].sequence, 7);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -44,7 +44,7 @@ use graph::{
     },
 };
 use orx_tree::{Collection, Dfs, NodeRef};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use query_scheduler::{QueryMode, QueryPermit};
 use slowlog::{SlowLog, SlowLogEntry};
 use wal::Wal;
@@ -112,8 +112,6 @@ pub struct SchemaSummary {
 #[derive(Debug)]
 pub struct QueryOutput {
     pub columns: Vec<String>,
-    /// Human-readable rows retained for diagnostics and internal smoke tests.
-    pub rows: Vec<Vec<String>>,
     /// Typed values used by the RESP/FalkorDB network compatibility layer.
     pub wire_rows: Vec<Vec<WireValue>>,
     pub stats: OutputStats,
@@ -163,69 +161,22 @@ impl WriteEscalation for ReadOnlyEscalation {
     }
 }
 
-/// Write-side escalation for a query that already holds the host's
-/// exclusive MVCC writer lock.
-///
-/// The engine's index documents are shared, non-MVCC state: a write publishes
-/// them (`commit_deferred_indexes`) before its new graph version is visible,
-/// and expects the host to keep readers out from that point on (see
-/// `graph::locks`). Readers here run on an MVCC snapshot *without* the host
-/// lock, so escalation takes the graph's index-publication lock exclusively:
-/// it waits for in-flight readers to finish, blocks new ones, and is held
-/// until the write commits or rolls back (this value is dropped). Before
-/// escalation — the match phase of a write — reads still run concurrently.
-struct PrelockedWriteEscalation {
-    publication: Arc<RwLock<()>>,
-    held: std::cell::RefCell<Option<parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, ()>>>,
-    /// when the write's own deadline falls: the wait for readers ends there, and at a cancel
-    deadline: Option<std::time::Instant>,
+/// Write-side escalation for a query that already holds the graph's writer slot: there is nothing left to acquire, because
+/// readers run on versions of their own, indexes included. It only records that the query did write.
+#[derive(Default)]
+struct WriterEscalation {
+    crossed: std::cell::Cell<bool>,
 }
 
-/// Take index publication exclusively, waiting for in-flight readers no longer than the deadline and no longer than a cancel
-/// of this request. The wait used to be unbounded: a write at commit behind one endless read never returned, and held the
-/// graph's single writer slot while it waited (2026-12-20).
-fn publication_exclusive(
-    publication: &Arc<RwLock<()>>,
-    deadline: Option<std::time::Instant>,
-) -> Result<parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, ()>, String> {
-    let cancel = graph::cancel::current();
-    let began = std::time::Instant::now();
-    loop {
-        if let Some(guard) = publication.try_write_arc_for(std::time::Duration::from_millis(50)) {
-            return Ok(guard);
-        }
-        if cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err("Query cancelled".to_string());
-        }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Err(format!(
-                "Query timed out: the write waited {} ms for running reads of this graph to finish before it could commit; nothing was written",
-                began.elapsed().as_millis()
-            ));
-        }
-    }
-}
-
-impl PrelockedWriteEscalation {
-    fn new(publication: &Arc<RwLock<()>>, timeout_ms: Option<u64>) -> Self {
-        Self {
-            publication: Arc::clone(publication),
-            held: std::cell::RefCell::new(None),
-            deadline: timeout_ms.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms)),
-        }
-    }
-
+impl WriterEscalation {
     fn crossed(&self) -> bool {
-        self.held.borrow().is_some()
+        self.crossed.get()
     }
 }
 
-impl WriteEscalation for PrelockedWriteEscalation {
+impl WriteEscalation for WriterEscalation {
     fn upgrade_to_write(&self) -> Result<(), String> {
-        let mut held = self.held.borrow_mut();
-        if held.is_none() {
-            *held = Some(publication_exclusive(&self.publication, self.deadline)?);
-        }
+        self.crossed.set(true);
         Ok(())
     }
 }
@@ -235,11 +186,14 @@ pub struct PreparedFalkorImport {
 }
 
 pub struct NativeGraph {
+    /// The current version. Held only to take it (readers) or to replace it (a commit): never while a query runs.
     inner: RwLock<MvccGraph>,
-    /// Readers hold this shared while executing; an escalated write holds it
-    /// exclusively while it publishes index documents and commits. See
-    /// [`PrelockedWriteEscalation`].
-    index_publication: Arc<RwLock<()>>,
+    /// The writer slot: one write at a time builds the next version. Readers never take it.
+    writer: Mutex<()>,
+    /// One checkpoint at a time. Taken before the writer slot by whoever needs both.
+    checkpointing: Mutex<()>,
+    /// The last memory report, with the version and the sample count it is for.
+    memory_report: Mutex<Option<(u64, usize, graph::graph::graph::MemoryUsageReport)>>,
     name: String,
     wal: Option<Wal>,
     import_folder: String,
@@ -248,11 +202,49 @@ pub struct NativeGraph {
     slow_log: SlowLog,
 }
 
+/// The writer slot of a graph, held. A write builds its version from the current one and publishes it at the end; readers go
+/// on taking the current version meanwhile, and the ones that hold it keep it for as long as they run.
+struct Writer<'a> {
+    graph: &'a RwLock<MvccGraph>,
+    _slot: MutexGuard<'a, ()>,
+}
+
+impl Writer<'_> {
+    fn read(&self) -> SharedGraph {
+        self.graph.read().read()
+    }
+
+    fn write(&self) -> Option<SharedGraph> {
+        self.graph.read().write()
+    }
+
+    fn commit(&self, version: SharedGraph) {
+        self.graph.write().commit(version);
+    }
+
+    fn rollback(&self) {
+        self.graph.read().rollback();
+    }
+}
+
+type SharedGraph = Arc<atomic_refcell::AtomicRefCell<graph::graph::graph::Graph>>;
+
 impl NativeGraph {
+    fn writer(&self) -> Writer<'_> {
+        Writer { _slot: self.writer.lock(), graph: &self.inner }
+    }
+
+    /// The current version. Whatever is written later, it stays as it is.
+    fn current(&self) -> SharedGraph {
+        self.inner.read().read()
+    }
+
     pub fn new(name: &str) -> Self {
         Self {
             inner: RwLock::new(MvccGraph::new(16_384, 16_384, 25, name)),
-            index_publication: Arc::new(RwLock::new(())),
+            writer: Mutex::new(()),
+            checkpointing: Mutex::new(()),
+            memory_report: Mutex::new(None),
             name: name.to_string(),
             wal: None,
             import_folder: String::new(),
@@ -327,7 +319,7 @@ impl NativeGraph {
             // exited without populating is filled here. This keeps WAL recovery
             // deterministic without re-introducing the snapshot progress-counter
             // hang fixed by the pending-only readiness predicate.
-            private.borrow_mut().populate_indexes_sync();
+            private.borrow().populate_indexes_sync();
         } else if has_snapshot {
             // MvccGraph::from_graph does not perform a commit, so publish the
             // restored graph Arc into its indexers explicitly for subsequent
@@ -340,7 +332,9 @@ impl NativeGraph {
 
         Ok(Self {
             inner: RwLock::new(mvcc),
-            index_publication: Arc::new(RwLock::new(())),
+            writer: Mutex::new(()),
+            checkpointing: Mutex::new(()),
+            memory_report: Mutex::new(None),
             name: name.to_string(),
             wal: Some(wal),
             import_folder: String::new(),
@@ -354,8 +348,7 @@ impl NativeGraph {
     /// single-key GRAPH.RESTORE payload format.
     #[must_use]
     pub fn export_falkordb_v19_payload(&self) -> Vec<u8> {
-        let host_guard = self.inner.read();
-        let committed = host_guard.read();
+        let committed = self.current();
         let graph = committed.borrow();
         snapshot::save_falkordb_v19_payload(&graph, &self.name)
     }
@@ -436,16 +429,18 @@ impl NativeGraph {
 
     /// Create a durable full-graph checkpoint and compact all WAL history that
     /// the checkpoint contains. The graph stays query-consistent throughout:
-    /// active readers may finish on their Arc snapshot while new writes wait.
+    /// it writes out one version while queries and writes go on.
     pub fn checkpoint(&self) -> Result<std::path::PathBuf, String> {
         let wal = self
             .wal
             .as_ref()
             .ok_or_else(|| "native host: checkpoint requires a persistent graph".to_string())?;
 
-        let host_guard = self.inner.write();
-        let committed = host_guard.read();
-        let sequence = wal.last_sequence();
+        let _one = self.checkpointing.lock();
+        // The writer slot is held only to take a version and the log position that belongs to it. The version is written out
+        // without it: queries, writes included, go on while a large graph goes to disk (it used to hold up all of them).
+        // Writes made meanwhile are in the log after `sequence`, which `reset_after` keeps.
+        let (committed, sequence) = self.version_and_sequence(wal);
 
         let path = {
             let graph = committed.borrow();
@@ -470,6 +465,18 @@ impl NativeGraph {
     }
 
 
+    /// The current version and the sequence of the last log record it contains.
+    fn version_and_sequence(&self, wal: &Wal) -> (SharedGraph, u64) {
+        let writer = self.writer();
+        (writer.read(), wal.last_sequence())
+    }
+
+    /// The sequence of the last record in the graph's log; 0 for a graph without one.
+    #[must_use]
+    pub fn log_sequence(&self) -> u64 {
+        self.wal.as_ref().map_or(0, Wal::last_sequence)
+    }
+
     pub fn wal_len(&self) -> Result<u64, String> {
         let wal = self
             .wal
@@ -484,8 +491,7 @@ impl NativeGraph {
     /// Constant-time live graph cardinalities and version, read from the
     /// committed graph snapshot without planning or executing Cypher.
     pub fn cardinality_and_version(&self) -> (u64, u64, u64) {
-        let host_guard = self.inner.read();
-        let committed = host_guard.read();
+        let committed = self.current();
         let graph = committed.borrow();
         (graph.node_count(), graph.relationship_count(), graph.version)
     }
@@ -494,8 +500,7 @@ impl NativeGraph {
     /// This avoids planning multiple db.* introspection procedures merely to
     /// populate status/monitoring surfaces.
     pub fn schema_summary(&self) -> SchemaSummary {
-        let host_guard = self.inner.read();
-        let committed = host_guard.read();
+        let committed = self.current();
         let graph = committed.borrow();
         SchemaSummary {
             labels: graph.get_labels().len(),
@@ -511,23 +516,33 @@ impl NativeGraph {
         &self,
         samples: usize,
     ) -> graph::graph::graph::MemoryUsageReport {
-        let host_guard = self.inner.read();
-        let committed = host_guard.read();
-        committed.borrow().memory_usage_report(samples)
+        // it walks every node, and a version does not change: one report for each version is enough
+        let committed = self.current();
+        let version = committed.borrow().version;
+        let mut kept = self.memory_report.lock();
+        if let Some((v, n, report)) = kept.as_ref()
+            && (*v, *n) == (version, samples)
+        {
+            return report.clone();
+        }
+        let report = committed.borrow().memory_usage_report(samples);
+        *kept = Some((version, samples, report.clone()));
+        report
     }
 
     /// Apply an upstream-compatible GRAPH.BULK batch with a durable checkpoint boundary.
     pub fn bulk_insert(&self, request: &bulk::BulkRequest) -> Result<String, String> {
         let _permit = QueryPermit::acquire(&self.name, "GRAPH.BULK", QueryMode::Write)?;
-        let mut host_guard = self.inner.write();
-        release_claim_on_error(&mut host_guard, |host_guard| {
+        let _one = self.checkpointing.lock();     // a bulk insert is made durable by a checkpoint of its own
+        let host_guard = self.writer();
+        release_claim_on_error(&host_guard, |host_guard| {
             self.bulk_insert_locked(host_guard, request)
         })
     }
 
     fn bulk_insert_locked(
         &self,
-        host_guard: &mut MvccGraph,
+        host_guard: &Writer<'_>,
         request: &bulk::BulkRequest,
     ) -> Result<String, String> {
         let private = host_guard
@@ -579,9 +594,6 @@ impl NativeGraph {
         }
 
         {
-            // Publishing index documents mutates the shared index: exclude
-            // snapshot readers until the new version is committed.
-            let _publication = self.index_publication.write();
             let mut graph = private.borrow_mut();
             docs.publish(&mut graph);
             drop(graph);
@@ -602,23 +614,6 @@ impl NativeGraph {
         ))
     }
 
-    /// A committed snapshot together with shared hold of index publication, taken so the shared index matches the snapshot
-    /// (adv_v24 L1): the host lock is held while publication is acquired, then released. Every holder of publication's write
-    /// side also holds the host write lock (an escalated write, bulk insert, constraint DDL), so while this thread holds the
-    /// host read lock no writer can hold or wait for publication: no cycle with the writers' order (host, then publication).
-    fn consistent_snapshot(
-        &self,
-    ) -> (
-        Arc<atomic_refcell::AtomicRefCell<graph::graph::graph::Graph>>,
-        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
-    ) {
-        let host_guard = self.inner.read();
-        let publication = self.index_publication.read_arc();
-        let snapshot = host_guard.read();
-        drop(host_guard);
-        (snapshot, publication)
-    }
-
     pub fn query(&self, cypher: &str) -> Result<QueryOutput, String> {
         self.query_with_timeout(cypher, None)
     }
@@ -631,8 +626,7 @@ impl NativeGraph {
         let mut breadcrumb = diagnostics::start_query(&self.name, cypher, "QUERY");
         let wall = Instant::now();
         let is_write = {
-            let host_guard = self.inner.read();
-            let snapshot = host_guard.read();
+            let snapshot = self.current();
             let plan = {
                 let graph_ref = snapshot.borrow();
                 graph_ref.get_plan(cypher)?
@@ -646,12 +640,12 @@ impl NativeGraph {
             self.execute_write(cypher, timeout_ms)
         } else {
             let _permit = QueryPermit::acquire(&self.name, cypher, QueryMode::Read)?;
-            let (snapshot, _publication) = self.consistent_snapshot();
+            let snapshot = self.current();
             let plan = {
                 let graph_ref = snapshot.borrow();
                 graph_ref.get_plan(cypher)?
             };
-            self.execute_read_held(snapshot, plan, timeout_ms)
+            self.execute_read(snapshot, plan, timeout_ms)
         };
 
         if result.is_ok() {
@@ -678,8 +672,7 @@ impl NativeGraph {
         let mut breadcrumb = diagnostics::start_query(&self.name, cypher, "READ");
         let wall = Instant::now();
         {
-            let host_guard = self.inner.read();
-            let snapshot = host_guard.read();
+            let snapshot = self.current();
             let plan = {
                 let graph_ref = snapshot.borrow();
                 graph_ref.get_plan(cypher)?
@@ -690,14 +683,14 @@ impl NativeGraph {
         }
 
         let _permit = QueryPermit::acquire(&self.name, cypher, QueryMode::Read)?;
-        let (snapshot, _publication) = self.consistent_snapshot();
+        let snapshot = self.current();
         let plan = {
             let graph_ref = snapshot.borrow();
             graph_ref.get_plan(cypher)?
         };
         debug_assert!(!plan_is_write(&plan));
         let timeout_ms = native_config::effective_timeout(per_query_timeout, false)?;
-        let result = self.execute_read_held(snapshot, plan, timeout_ms);
+        let result = self.execute_read(snapshot, plan, timeout_ms);
         if result.is_ok() {
             self.slow_log
                 .add("GRAPH.RO_QUERY", cypher, wall.elapsed().as_secs_f64() * 1000.0);
@@ -707,8 +700,7 @@ impl NativeGraph {
     }
 
     pub fn schema_version(&self) -> u64 {
-        let host_guard = self.inner.read();
-        let committed = host_guard.read();
+        let committed = self.current();
         committed.borrow().schema_version
     }
 
@@ -743,13 +735,11 @@ impl NativeGraph {
             .wal
             .as_ref()
             .ok_or_else(|| "native host: GRAPH.COPY requires a persistent source graph".to_string())?;
-        let sequence = source_wal.last_sequence();
+        let (committed, sequence) = self.version_and_sequence(source_wal);
 
         // Copy the current committed graph, not merely the current WAL. The WAL
         // may have been compacted after a checkpoint, so its remaining frames
         // are not necessarily the graph's full history.
-        let host_guard = self.inner.read();
-        let committed = host_guard.read();
         {
             let graph = committed.borrow();
             snapshot::write_checkpoint(
@@ -760,7 +750,6 @@ impl NativeGraph {
             )?;
         }
         drop(committed);
-        drop(host_guard);
 
         Self::open_persistent(destination_name, destination_wal)
     }
@@ -778,9 +767,9 @@ impl NativeGraph {
             return Err("constraint must include at least one property".to_string());
         }
 
-        let mut host_guard = self.inner.write();
+        let host_guard = self.writer();
         release_claim_on_error(
-            &mut host_guard,
+            &host_guard,
             |host_guard| {
                 self.mutate_constraint_locked(
                     host_guard,
@@ -796,19 +785,13 @@ impl NativeGraph {
 
     fn mutate_constraint_locked(
         &self,
-        host_guard: &mut MvccGraph,
+        host_guard: &Writer<'_>,
         create: bool,
         constraint_type: ConstraintType,
         entity_type: EntityType,
         label: &str,
         properties: &[String],
     ) -> Result<(), String> {
-        // Constraint changes can build or validate against the shared index;
-        // keep snapshot readers out of it until this commits or rolls back.
-        let _publication = publication_exclusive(
-            &self.index_publication,
-            native_config::builtin_default_timeout(true).map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms)),
-        )?;
         let private = host_guard
             .write()
             .ok_or_else(|| "native host: another MVCC write is in progress".to_string())?;
@@ -899,8 +882,7 @@ impl NativeGraph {
 
 
     pub fn explain(&self, cypher: &str) -> Result<Vec<String>, String> {
-        let host_guard = self.inner.read();
-        let snapshot = host_guard.read();
+        let snapshot = self.current();
         let plan = {
             let graph_ref = snapshot.borrow();
             graph_ref.get_plan(cypher)?.plan
@@ -919,8 +901,7 @@ impl NativeGraph {
     pub fn profile(&self, cypher: &str) -> Result<Vec<String>, String> {
         let wall = Instant::now();
         let is_write = {
-            let host_guard = self.inner.read();
-            let snapshot = host_guard.read();
+            let snapshot = self.current();
             let plan = {
                 let graph_ref = snapshot.borrow();
                 graph_ref.get_plan(cypher)?
@@ -934,8 +915,7 @@ impl NativeGraph {
         } else {
             let _permit = QueryPermit::acquire(&self.name, cypher, QueryMode::Read)?;
             let (snapshot, plan) = {
-                let host_guard = self.inner.read();
-                let snapshot = host_guard.read();
+                let snapshot = self.current();
                 let plan = {
                     let graph_ref = snapshot.borrow();
                     graph_ref.get_plan(cypher)?
@@ -967,9 +947,6 @@ impl NativeGraph {
         timeout_ms: Option<u64>,
     ) -> Result<Vec<String>, String> {
         let lock = ReadOnlyEscalation;
-        // Keep an escalated writer from publishing index documents while this
-        // snapshot reader may scan the shared index.
-        let _publication = self.index_publication.read();
         let runtime = Runtime::new(
             snapshot,
             parameters,
@@ -993,15 +970,15 @@ impl NativeGraph {
         cypher: &str,
         timeout_ms: Option<u64>,
     ) -> Result<Vec<String>, String> {
-        let mut host_guard = self.inner.write();
-        release_claim_on_error(&mut host_guard, |host_guard| {
+        let host_guard = self.writer();
+        release_claim_on_error(&host_guard, |host_guard| {
             self.execute_write_profile_locked(host_guard, cypher, timeout_ms)
         })
     }
 
     fn execute_write_profile_locked(
         &self,
-        host_guard: &mut MvccGraph,
+        host_guard: &Writer<'_>,
         cypher: &str,
         timeout_ms: Option<u64>,
     ) -> Result<Vec<String>, String> {
@@ -1020,7 +997,7 @@ impl NativeGraph {
             .write()
             .ok_or_else(|| "native host: another MVCC write is in progress".to_string())?;
 
-        let escalation = PrelockedWriteEscalation::new(&self.index_publication, timeout_ms);
+        let escalation = WriterEscalation::default();
         let runtime = Runtime::new(
             Arc::clone(&private),
             parameters,
@@ -1040,10 +1017,6 @@ impl NativeGraph {
         let result = match runtime.query() {
             Ok(result) => result,
             Err(err) => {
-                if escalation.crossed() {
-                    let committed = host_guard.read();
-                    runtime.resync_published_indexes(&committed);
-                }
                 host_guard.rollback();
                 return Err(err);
             }
@@ -1063,17 +1036,11 @@ impl NativeGraph {
                 // leave memory ahead of disk; discard it instead. The graph's
                 // data is unchanged either way.
                 let Some(effects) = runtime.effects_buffer.borrow_mut().take() else {
-                    let committed = host_guard.read();
-                    runtime.resync_published_indexes(&committed);
-                    drop(committed);
                     host_guard.rollback();
                     return Ok(lines);
                 };
 
                 if let Err(err) = wal.append_effects(effects, self.name.as_bytes()) {
-                    let committed = host_guard.read();
-                    runtime.resync_published_indexes(&committed);
-                    drop(committed);
                     host_guard.rollback();
                     return Err(err);
                 }
@@ -1087,20 +1054,6 @@ impl NativeGraph {
     }
 
     fn execute_read(
-        &self,
-        snapshot: Arc<atomic_refcell::AtomicRefCell<graph::graph::graph::Graph>>,
-        plan: Plan,
-        timeout_ms: Option<u64>,
-    ) -> Result<QueryOutput, String> {
-        // Keep an escalated writer from publishing index documents while this
-        // snapshot reader may scan the shared index.
-        let _publication = self.index_publication.read();
-        self.execute_read_held(snapshot, plan, timeout_ms)
-    }
-
-    /// `execute_read` for a caller that already holds `index_publication` shared (a snapshot batch holds it across all its
-    /// reads, so the shared index can't move under the snapshot between them).
-    fn execute_read_held(
         &self,
         snapshot: Arc<atomic_refcell::AtomicRefCell<graph::graph::graph::Graph>>,
         Plan {
@@ -1139,15 +1092,15 @@ impl NativeGraph {
         cypher: &str,
         timeout_ms: Option<u64>,
     ) -> Result<QueryOutput, String> {
-        let mut host_guard = self.inner.write();
-        release_claim_on_error(&mut host_guard, |host_guard| {
+        let host_guard = self.writer();
+        release_claim_on_error(&host_guard, |host_guard| {
             self.execute_write_locked(host_guard, cypher, timeout_ms)
         })
     }
 
     fn execute_write_locked(
         &self,
-        host_guard: &mut MvccGraph,
+        host_guard: &Writer<'_>,
         cypher: &str,
         timeout_ms: Option<u64>,
     ) -> Result<QueryOutput, String> {
@@ -1172,7 +1125,7 @@ impl NativeGraph {
             .write()
             .ok_or_else(|| "native host: another MVCC write is in progress".to_string())?;
 
-        let escalation = PrelockedWriteEscalation::new(&self.index_publication, timeout_ms);
+        let escalation = WriterEscalation::default();
         let runtime = Runtime::new(
             Arc::clone(&private),
             parameters,
@@ -1193,10 +1146,6 @@ impl NativeGraph {
         let mut result = match runtime.query() {
             Ok(result) => result,
             Err(err) => {
-                if escalation.crossed() {
-                    let committed = host_guard.read();
-                    runtime.resync_published_indexes(&committed);
-                }
                 host_guard.rollback();
                 return Err(err);
             }
@@ -1208,10 +1157,6 @@ impl NativeGraph {
         let output = match capture_output(&runtime, &result) {
             Ok(output) => output,
             Err(err) => {
-                if escalation.crossed() {
-                    let committed = host_guard.read();
-                    runtime.resync_published_indexes(&committed);
-                }
                 host_guard.rollback();
                 return Err(err);
             }
@@ -1232,17 +1177,11 @@ impl NativeGraph {
                 // leave memory ahead of disk; discard it instead. The graph's
                 // data is unchanged either way.
                 let Some(effects) = runtime.effects_buffer.borrow_mut().take() else {
-                    let committed = host_guard.read();
-                    runtime.resync_published_indexes(&committed);
-                    drop(committed);
                     host_guard.rollback();
                     return Ok(output);
                 };
 
                 if let Err(err) = wal.append_effects(effects, self.name.as_bytes()) {
-                    let committed = host_guard.read();
-                    runtime.resync_published_indexes(&committed);
-                    drop(committed);
                     host_guard.rollback();
                     return Err(err);
                 }
@@ -1262,8 +1201,7 @@ impl NativeGraph {
     /// later statements see what earlier ones wrote, and the version is published (and made durable as one WAL payload) only if
     /// every statement succeeds. On any error nothing is published and the index of the failing statement is returned.
     ///
-    /// Index and constraint DDL are refused inside a transaction: the engine publishes index documents outside the MVCC
-    /// version, so they could not be rolled back with it.
+    /// Index and constraint DDL are refused inside a transaction.
     pub fn transaction(&self, cyphers: &[String]) -> Result<Vec<QueryOutput>, (usize, String)> {
         self.transaction_flagged(cyphers, &[])
     }
@@ -1278,8 +1216,8 @@ impl NativeGraph {
         let _permit = QueryPermit::acquire(&self.name, "<transaction>", QueryMode::Write).map_err(|e| (0, e))?;
         let mut failed_at = 0usize;
         let result = {
-            let mut host_guard = self.inner.write();
-            release_claim_on_error(&mut host_guard, |host_guard| {
+            let host_guard = self.writer();
+            release_claim_on_error(&host_guard, |host_guard| {
                 self.transaction_locked(host_guard, cyphers, read_only, timeout_ms, &mut failed_at)
             })
         };
@@ -1291,15 +1229,9 @@ impl NativeGraph {
     /// whatever is written meanwhile. Write plans are refused (the index of the first one is returned).
     pub fn snapshot_read(&self, cyphers: &[String]) -> Result<Vec<QueryOutput>, (usize, String)> {
         let mut breadcrumb = diagnostics::start_query(&self.name, "<snapshot>", "SNAPSHOT");
-        // Lock order as for every read: the scheduler permit first, then index publication. One permit covers the whole
-        // batch (taking one per statement while holding publication would deadlock against a writer that holds its write
-        // permit and waits for publication). Publication is held shared for the whole batch so the shared index can't
-        // change between the batch's reads.
+        // One permit and one version for the whole batch.
         let _permit = QueryPermit::acquire(&self.name, "<snapshot>", QueryMode::Read).map_err(|e| (0, e))?;
-        // Snapshot and publication are taken together, host lock first (see consistent_snapshot): never publication first,
-        // which deadlocks against a writer (adv_v23 K1), and never with a gap between them, which lets the shared index run
-        // ahead of the snapshot (adv_v24 L1).
-        let (snapshot, _publication) = self.consistent_snapshot();
+        let snapshot = self.current();
         let mut outputs = Vec::with_capacity(cyphers.len());
         for (i, cypher) in cyphers.iter().enumerate() {
             let timeout_ms = native_config::effective_timeout(None, false).map_err(|e| (i, e))?;
@@ -1311,7 +1243,7 @@ impl NativeGraph {
                 breadcrumb.complete(false);
                 return Err((i, "a snapshot read can't contain a write".to_string()));
             }
-            match self.execute_read_held(Arc::clone(&snapshot), plan, timeout_ms) {
+            match self.execute_read(Arc::clone(&snapshot), plan, timeout_ms) {
                 Ok(o) => outputs.push(o),
                 Err(e) => {
                     breadcrumb.complete(false);
@@ -1325,7 +1257,7 @@ impl NativeGraph {
 
     fn transaction_locked(
         &self,
-        host_guard: &mut MvccGraph,
+        host_guard: &Writer<'_>,
         cyphers: &[String],
         read_only: &[bool],
         timeout_ms: Option<u64>,
@@ -1334,21 +1266,13 @@ impl NativeGraph {
         let private = host_guard
             .write()
             .ok_or_else(|| "native host: another MVCC write is in progress".to_string())?;
-        let escalation = PrelockedWriteEscalation::new(&self.index_publication, timeout_ms);
+        let escalation = WriterEscalation::default();
         let mut effects: Option<EffectsBuffer> = None;
         let mut outputs = Vec::with_capacity(cyphers.len());
         let mut modified_any = false;
-        let mut last: Option<Runtime<'_>> = None;
 
-        // Undo everything: the private version is discarded, and any index documents already published by an escalated
-        // statement are resynchronised to the committed graph.
-        let abort = |host_guard: &mut MvccGraph, last: &Option<Runtime<'_>>, err: String| -> Result<Vec<QueryOutput>, String> {
-            if escalation.crossed()
-                && let Some(rt) = last
-            {
-                let committed = host_guard.read();
-                rt.resync_published_indexes(&committed);
-            }
+        // Undo everything: the private version is discarded, and the indexes are as they were before the first statement.
+        let abort = |err: String| -> Result<Vec<QueryOutput>, String> {
             host_guard.rollback();
             Err(err)
         };
@@ -1361,18 +1285,18 @@ impl NativeGraph {
             };
             let planned = match planned {
                 Ok(p) => p,
-                Err(err) => return abort(host_guard, &last, err),
+                Err(err) => return abort(err),
             };
             if planned
                 .plan
                 .iter()
                 .any(|n| matches!(n, IR::CreateIndex { .. } | IR::DropIndex { .. }))
             {
-                return abort(host_guard, &last, "index DDL is not allowed inside a transaction".to_string());
+                return abort("index DDL is not allowed inside a transaction".to_string());
             }
             let is_write = plan_is_write(&planned);
             if is_write && read_only.get(i).copied().unwrap_or(false) {
-                return abort(host_guard, &last, "Read only query cannot perform writes".to_string());
+                return abort("Read only query cannot perform writes".to_string());
             }
             let Plan { plan, cached, parameters, .. } = planned;
             let runtime = Runtime::new(
@@ -1394,27 +1318,18 @@ impl NativeGraph {
             if let Some(buf) = effects.take() {
                 *runtime.effects_buffer.borrow_mut() = Some(buf);
             }
-            // one index undo log for the whole transaction: a failure in this statement resyncs every index document the
-            // earlier statements published (they live outside the MVCC version)
-            if let Some(prev) = &last {
-                runtime.carry_published_from(prev);
-            }
             let mut result = match runtime.query() {
                 Ok(result) => result,
-                Err(err) => {
-                    last = Some(runtime);
-                    return abort(host_guard, &last, err);
-                }
+                Err(err) => return abort(err),
             };
             result.stats.cached = cached;
             modified_any |= query_modified(&runtime, &result.stats);
             let output = capture_output(&runtime, &result);
             drop(result);
             effects = runtime.effects_buffer.borrow_mut().take();
-            last = Some(runtime);
             match output {
                 Ok(o) => outputs.push(o),
-                Err(err) => return abort(host_guard, &last, err),
+                Err(err) => return abort(err),
             }
         }
         *failed_at = cyphers.len();
@@ -1425,11 +1340,11 @@ impl NativeGraph {
             {
                 let Some(buf) = effects.take() else {
                     // nothing reached the effects stream: the data is unchanged, so publish nothing
-                    let _ = abort(host_guard, &last, String::new());
+                    let _ = abort(String::new());
                     return Ok(outputs);
                 };
                 if let Err(err) = wal.append_effects(buf, self.name.as_bytes()) {
-                    return abort(host_guard, &last, err);
+                    return abort(err);
                 }
             }
             host_guard.commit(Arc::clone(&private));
@@ -1482,6 +1397,9 @@ fn wait_for_recovered_indexes(
 
     loop {
         let snapshot = mvcc.read();
+        if !snapshot.borrow().is_populating_indexes() {
+            return Ok(());
+        }
         let infos = snapshot.borrow().index_info();
 
         // FalkorDB's actual operational predicate is the generation-scoped
@@ -1505,10 +1423,6 @@ fn wait_for_recovered_indexes(
             })
             .collect();
 
-        if incomplete.is_empty() {
-            return Ok(());
-        }
-
         if Instant::now() >= deadline {
             return Err(format!(
                 "native host: timed out waiting for recovered index population: {}",
@@ -1529,7 +1443,7 @@ fn wait_for_recovered_indexes(
 /// `MvccGraph::write()` sets a flag that only `commit` or `rollback` clears;
 /// an early `?` that skipped both used to leave the graph rejecting every
 /// later write ("another MVCC write is in progress") until restart. The caller
-/// holds the host's exclusive lock for the whole body, so no other writer can
+/// holds the graph's writer slot for the whole body, so no other writer can
 /// have claimed the flag in between, and `rollback` is idempotent — calling it
 /// after a body that already rolled back is a no-op.
 ///
@@ -1537,8 +1451,8 @@ fn wait_for_recovered_indexes(
 /// into an error: the half-built private version is discarded and the graph
 /// stays writable, instead of the connection dying with the claim held.
 fn release_claim_on_error<T>(
-    host_guard: &mut MvccGraph,
-    body: impl FnOnce(&mut MvccGraph) -> Result<T, String>,
+    host_guard: &Writer<'_>,
+    body: impl FnOnce(&Writer<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(host_guard)))
         .unwrap_or_else(|panic| {
@@ -1583,6 +1497,15 @@ fn plan_is_write(plan: &Plan) -> bool {
     })
 }
 
+impl QueryOutput {
+    /// The rows as text, for diagnostics and the smoke tests. Made when asked for: it used to be built for every query beside
+    /// the typed values, which doubled the work of returning a large result.
+    #[must_use]
+    pub fn rows(&self) -> Vec<Vec<String>> {
+        self.wire_rows.iter().map(|row| row.iter().map(|value| format!("{value:?}")).collect()).collect()
+    }
+}
+
 fn capture_output(
     runtime: &Runtime<'_>,
     result: &ResultSummary<'_>,
@@ -1594,32 +1517,26 @@ fn capture_output(
         .collect();
 
     let graph_version = runtime.g.borrow().version;
-    let mut rows = Vec::new();
     let mut wire_rows = Vec::new();
 
     for batch in &result.result {
         for row_idx in batch.active_indices() {
-            let mut row = Vec::with_capacity(runtime.return_names.len());
             let mut wire_row = Vec::with_capacity(runtime.return_names.len());
 
             for var in &runtime.return_names {
                 if let Some(value) = batch.value_at(var.id, row_idx) {
-                    row.push(format!("{value:?}"));
                     wire_row.push(WireValue::capture(runtime, &value)?);
                 } else {
-                    row.push("Null".to_string());
                     wire_row.push(WireValue::Null);
                 }
             }
 
-            rows.push(row);
             wire_rows.push(wire_row);
         }
     }
 
     Ok(QueryOutput {
         columns,
-        rows,
         wire_rows,
         stats: OutputStats::from(&result.stats),
         graph_version,
@@ -1627,58 +1544,222 @@ fn capture_output(
 }
 #[cfg(test)]
 mod stall_tests {
-    //! The stall of 2026-12-20: one read that never ended held index publication; a write that reached commit waited for it
-    //! with no limit while holding the graph's writer slot; every later query of the graph queued behind the write.
+    //! The stall of 2026-12-20: one read that never ended, a write that waited for it at commit, and every later query of
+    //! the graph waiting behind that write. No query waits for another graph query now, except a write for the write before.
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    fn graph(name: &str) -> NativeGraph {
+        let g = NativeGraph::new(name);
+        g.query("CREATE INDEX FOR (n:T) ON (n.k)").unwrap();
+        while g.current().borrow().is_populating_indexes() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        g.query("UNWIND range(0, 99) AS i CREATE (:T {i: i, k: 0})").unwrap();
+        g
+    }
+
+    fn number(out: &QueryOutput) -> i64 {
+        match out.wire_rows[0][0] {
+            WireValue::Int(n) => n,
+            ref other => panic!("{other:?}"),
+        }
+    }
+
+    const BY_INDEX: &str = "MATCH (n:T) WHERE n.k = 1 RETURN count(n)";
 
     #[test]
-    fn the_commit_lock_wait_ends_at_the_deadline() {
-        let publication = Arc::new(RwLock::new(()));
-        let reader = publication.read_arc();     // a read that does not end
-        let began = Instant::now();
-        let got = publication_exclusive(&publication, Some(Instant::now() + Duration::from_millis(300)));
-        assert!(got.is_err_and(|e| e.contains("timed out") && e.contains("nothing was written")));
-        assert!(began.elapsed() < Duration::from_secs(3), "it returned at its deadline, not when the reader ended");
-        drop(reader);
-        assert!(publication_exclusive(&publication, Some(Instant::now() + Duration::from_millis(300))).is_ok());
+    fn a_write_commits_while_a_read_runs_and_the_read_keeps_its_version() {
+        let g = graph("t_read_running");
+        let endless = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let r = g.query("UNWIND range(1, 100000) AS a UNWIND range(1, 100000) AS b WITH a, b WHERE a * b = -1 RETURN count(a)");
+                endless.store(true, Ordering::Relaxed);
+                r
+            });
+            while !query_scheduler::snapshot_running().iter().any(|q| q.graph_name == "t_read_running") {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let held = g.current();
+            let began = Instant::now();
+            g.query("MATCH (n:T) WHERE n.i < 10 SET n.k = 1").unwrap();
+            assert_eq!(number(&g.query(BY_INDEX).unwrap()), 10, "a new read sees the write");
+            assert!(began.elapsed() < Duration::from_secs(5), "neither waited for the running read");
+            assert!(!endless.load(Ordering::Relaxed), "which is still running");
+            let plan = held.borrow().get_plan(BY_INDEX).unwrap();
+            assert_eq!(number(&g.execute_read(Arc::clone(&held), plan, None).unwrap()), 0, "the version taken before is as it was, in its index too");
+            let id = query_scheduler::snapshot_running().into_iter().find(|q| q.graph_name == "t_read_running").unwrap().id;
+            assert!(query_scheduler::cancel(id));
+            assert!(reader.join().unwrap().is_err_and(|e| e.contains("cancelled")));
+        });
     }
 
     #[test]
-    fn the_commit_lock_wait_ends_at_a_cancel() {
-        let publication = Arc::new(RwLock::new(()));
-        let _reader = publication.read_arc();
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let outer = graph::cancel::set(Some(Arc::clone(&flag)));
-        let setter = { let flag = Arc::clone(&flag); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(150)); flag.store(true, std::sync::atomic::Ordering::Relaxed); }) };
-        let began = Instant::now();
-        let got = publication_exclusive(&publication, None);     // no deadline at all: only the cancel ends it
-        graph::cancel::set(outer);
-        setter.join().unwrap();
-        assert!(got.is_err_and(|e| e.contains("cancelled")));
-        assert!(began.elapsed() < Duration::from_secs(3));
+    fn a_read_starts_and_status_answers_while_a_write_runs() {
+        let g = graph("t_write_running");
+        let _writer = g.writer();     // a write that does not end
+        let claimed = _writer.write().unwrap();
+        assert_eq!(number(&g.query("MATCH (n:T) RETURN count(n)").unwrap()), 100);
+        assert_eq!(g.cardinality_and_version().0, 100);
+        assert_eq!(g.schema_summary().index_definitions, 1);
+        drop(claimed);
+        _writer.rollback();
     }
 
     #[test]
-    fn a_write_behind_an_endless_read_fails_and_the_graph_goes_on_answering() {
-        crate::init_engine_for_tests();
-        let g = NativeGraph::new("stall_test_graph");
-        g.query("CREATE INDEX FOR (a:A) ON (a.v)").unwrap();
-        g.query("CREATE (:A {v: 1})").unwrap();
-        let reader = g.index_publication.read_arc();     // stands for a read that never finishes
-        let began = Instant::now();
-        let write = g.execute_write("CREATE (:A {v: 2})", Some(400));
-        let waited = began.elapsed();
-        assert!(waited < Duration::from_secs(5), "the write returned ({waited:?}) instead of waiting for the read for ever");
-        let e = write.err().expect("the write cannot commit while the read holds index publication: it must fail, not wait");
-        assert!(e.contains("timed out") && e.contains("nothing was written"), "{e}");
-        assert!(waited >= Duration::from_millis(350), "it did wait for the read up to its deadline ({waited:?})");
-        // whatever the write did, the graph still answers reads and the next write
-        let rows = g.query_read_only("MATCH (a:A) RETURN count(a)").unwrap();
-        let _ = rows;
-        drop(reader);
-        g.query("CREATE (:A {v: 3})").unwrap();
-        let after = g.query_read_only("MATCH (a:A) RETURN count(a)").unwrap();
-        let _ = after;
+    fn a_graph_recovers_from_its_log_with_its_indexes_again_and_again() {
+        // the index builders of a replayed log are still finishing when recovery goes on: it panicked on the graph's borrow
+        let dir = std::env::temp_dir().join(format!("fdb-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = dir.join("g.wal");
+        {
+            let g = NativeGraph::open_persistent("g", &wal).unwrap();
+            for (label, key) in [("T", "k"), ("T", "i"), ("U", "k"), ("V", "k")] {
+                g.query(&format!("CREATE INDEX FOR (n:{label}) ON (n.{key})")).unwrap();
+            }
+            for label in ["T", "U", "V"] {
+                g.query(&format!("UNWIND range(1, 3000) AS i CREATE (:{label} {{i: i, k: i % 2}})")).unwrap();
+            }
+        }
+        for _ in 0..25 {
+            let g = NativeGraph::open_persistent("g", &wal).unwrap();
+            for label in ["T", "U", "V"] {
+                assert_eq!(number(&g.query(&format!("MATCH (n:{label}) WHERE n.k = 1 RETURN count(n)")).unwrap()), 1500);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_in_key_order_is_the_page_a_full_sort_gives() {
+        let g = graph("t_pages");
+        g.query("CREATE INDEX FOR (n:P) ON (n.k)").unwrap();
+        while g.current().borrow().is_populating_indexes() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // keys that repeat, keys of other types, nodes without the key
+        g.query("UNWIND range(0, 299) AS i CREATE (:P {i: i, k: 'k' + toString(i * 37 % 83)})").unwrap();
+        g.query("UNWIND range(300, 330) AS i CREATE (:P {i: i, k: i})").unwrap();
+        g.query("UNWIND range(331, 340) AS i CREATE (:P {i: i})").unwrap();
+        for order in ["n.k, n.i", "n.k DESC, n.i DESC", "n.k ASC, n.i DESC"] {
+            for (from, limit) in [("k1", "LIMIT 7"), ("k", "SKIP 20 LIMIT 15"), ("k5", "LIMIT 500"), ("k9", "LIMIT 3"), ("k3", "LIMIT 0")] {
+                for shape in ["RETURN n.k, n.i", "RETURN n.k AS a, n.i AS b", "WITH n AS n, n.i AS z RETURN n.k, z"] {
+                    let order = match shape {
+                        "RETURN n.k AS a, n.i AS b" => order.replace("n.k", "a").replace("n.i", "b"),
+                        "WITH n AS n, n.i AS z RETURN n.k, z" => order.replace("n.i", "z"),
+                        _ => order.to_string(),
+                    };
+                    for op in [">", ">=", "<"] {
+                        let by_index = format!("MATCH (n:P) WHERE n.k {op} '{from}' {shape} ORDER BY {order} {limit}");
+                        // `n.k + ''` is not usable by the index
+                        let by_scan = format!("MATCH (n:P) WHERE n.k {op} '{from}' AND n.k + '' = n.k {shape} ORDER BY {order} {limit}")
+                            .replace("MATCH (n:P) WHERE n.k ", "MATCH (n:P) WHERE toString(n.k) = n.k AND n.k + '' ");
+                        assert_eq!(g.query(&by_index).unwrap().rows(), g.query(&by_scan).unwrap().rows(), "{by_index}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_result_written_as_text_is_the_same_json_as_its_tree() {
+        let g = graph("t_json");
+        let out = g.query("MATCH (n:T {i: 3}) RETURN n, n.i, 1.5, 0.0/0.0, true, null, 'q\"\\n\u{e9}', [1, 'a', [null, {b: 2, a: 'x'}]], {z: 1, y: [2.0]}, point({latitude: 1.0, longitude: 2.0}), date('2026-12-21')").unwrap();
+        let text: serde_json::Value = serde_json::from_slice(&api::query_output_body("t_json", &out)).unwrap();
+        assert_eq!(text, serde_json::from_str::<serde_json::Value>(&api::query_output_json("t_json", out).to_string()).unwrap());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_indexes_as_they_were() {
+        let g = graph("t_failed_write");
+        let all = "MATCH (n:T) WHERE n.k >= 0 RETURN count(n)";
+        let failing = [
+            "MATCH (n:T) SET n.k = 1".to_string(),
+            "MATCH (n:T) WHERE n.k = 1 AND n.i < 50 DELETE n".to_string(),
+            "UNWIND range(1, 5) AS i CREATE (:T {i: 1000 + i, k: 1})".to_string(),
+            "MATCH (n:T) RETURN toInteger(n)".to_string(),
+        ];
+        assert_eq!(g.transaction(&failing).err().map(|e| e.0), Some(3));
+        assert_eq!(number(&g.query(BY_INDEX).unwrap()), 0);
+        assert_eq!(number(&g.query(all).unwrap()), 100);
+        g.query("MATCH (n:T {i: 7}) SET n.k = 1").unwrap();
+        assert_eq!(number(&g.query(BY_INDEX).unwrap()), 1, "and later writes index as usual");
+    }
+
+    #[test]
+    fn index_and_scan_agree_in_every_version_while_writes_and_index_builds_go_on() {
+        let g = graph("t_agree");
+        let stop = AtomicBool::new(false);
+        let reads = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        // `k` and `j` are indexed (`j` comes and goes); `k + 0` is not usable by an index, so it scans
+                        let out = g.snapshot_read(&[
+                            "MATCH (n:T) WHERE n.k = 1 RETURN count(n)".into(),
+                            "MATCH (n:T) WHERE n.k + 0 = 1 RETURN count(n)".into(),
+                            "MATCH (n:T) WHERE n.j = 2 RETURN count(n)".into(),
+                            "MATCH (n:T) WHERE n.j + 0 = 2 RETURN count(n)".into(),
+                            "MATCH (n:T) RETURN count(n)".into(),
+                        ]).unwrap();
+                        let n: Vec<i64> = out.iter().map(number).collect();
+                        assert_eq!(n[0], n[1], "the index of a version answers as a scan of it: {n:?}");
+                        assert_eq!(n[2], n[3], "also while it is being built, and after a drop: {n:?}");
+                        assert_eq!(n[4], 100, "a write is seen whole: {n:?}");
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            for step in 0..300i64 {
+                let lo = step * 7 % 90;
+                g.query(&format!("MATCH (n:T) WHERE n.i >= {lo} AND n.i < {} SET n.k = 1 - n.k, n.j = {}", lo + 10, step % 4)).unwrap();
+                // same number of entities before and after, in one transaction
+                g.transaction(&[
+                    format!("MATCH (n:T {{i: {}}}) DELETE n", step % 100),
+                    format!("CREATE (:T {{i: {}, k: {}, j: 2}})", step % 100, step % 2),
+                ]).unwrap();
+                match step % 60 {
+                    20 => { g.query("CREATE INDEX FOR (n:T) ON (n.j)").unwrap(); }
+                    55 => { g.query("DROP INDEX ON :T(n.j)").or_else(|_| g.query("DROP INDEX FOR (n:T) ON (n.j)")).unwrap(); }
+                    _ => {}
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(reads.load(Ordering::Relaxed) > 20, "readers got through while the writer ran: {reads:?}");
+    }
+
+    #[test]
+    fn a_checkpoint_taken_while_writes_go_on_recovers_every_write() {
+        // found 2026-12-21: compaction emptied the log, and with it writes made while the checkpoint was written
+        let dir = std::env::temp_dir().join(format!("fdb-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = dir.join("g.wal");
+        {
+            let g = NativeGraph::open_persistent("g", &wal).unwrap();
+            g.query("CREATE INDEX FOR (n:T) ON (n.k)").unwrap();
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        g.checkpoint().unwrap();
+                    }
+                });
+                for i in 0..400 {
+                    g.query(&format!("CREATE (:T {{i: {i}, k: {}}})", i % 2)).unwrap();
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+        }
+        let g = NativeGraph::open_persistent("g", &wal).unwrap();
+        assert_eq!(number(&g.query("MATCH (n:T) RETURN count(DISTINCT n.i)").unwrap()), 400);
+        assert_eq!(number(&g.query("MATCH (n:T) RETURN count(n)").unwrap()), 400);
+        assert_eq!(number(&g.query(BY_INDEX).unwrap()), 200);
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

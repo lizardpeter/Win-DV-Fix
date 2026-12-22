@@ -4,7 +4,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, LazyLock,
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use parking_lot::{Condvar, Mutex};
@@ -79,6 +79,25 @@ fn worker_limit() -> usize {
         .max(1)
 }
 
+/// A query that has run this long no longer holds a worker slot: the slots share the processor out among short queries, and a
+/// few long reads filling them all made every other read of their graph wait until one of them ended.
+const LONG: Duration = Duration::from_millis(250);
+
+/// However many are long, no more than this run at once: each holds a thread and its results.
+fn running_limit() -> usize {
+    (worker_limit() * 8).max(64)
+}
+
+fn slots_held(state: &SchedulerState) -> usize {
+    state.running.iter().filter(|entry| entry.info.start.elapsed() < LONG).count()
+}
+
+/// when the next running query stops holding its slot: a waiting reader looks again then
+fn next_slot_freed(state: &SchedulerState) -> Option<Instant> {
+    let now = Instant::now();
+    state.running.iter().map(|entry| entry.info.start + LONG).filter(|at| *at > now).min()
+}
+
 fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -100,32 +119,19 @@ fn graph_has_running_writer(state: &SchedulerState, graph_name: &str) -> bool {
     })
 }
 
-fn earlier_waiting_writer(
-    state: &SchedulerState,
-    index: usize,
-    graph_name: &str,
-) -> bool {
-    state.waiting.iter().take(index).any(|entry| {
-        entry.graph_name == graph_name && entry.mode == QueryMode::Write
-    })
-}
-
 fn ticket_is_eligible(
     state: &SchedulerState,
-    index: usize,
     ticket: &WaitingTicket,
 ) -> bool {
-    if state.running.len() >= worker_limit() {
-        return false;
-    }
-
     match ticket.mode {
-        // MVCC readers execute on detached committed snapshots, so an existing
-        // reader does not block a writer from building the next COW version.
+        // One writer for each graph at a time. It never waits for readers, nor for a worker slot: long reads filling the
+        // slots must not hold up writes (there are at most as many writers as graphs).
         QueryMode::Write => !graph_has_running_writer(state, &ticket.graph_name),
+        // A reader runs on a version of its own, so no writer holds it up. Past the worker limit a graph with nothing
+        // running still gets one read: long reads of one graph must not shut out the others.
         QueryMode::Read => {
-            !graph_has_running_writer(state, &ticket.graph_name)
-                && !earlier_waiting_writer(state, index, &ticket.graph_name)
+            (slots_held(state) < worker_limit() && state.running.len() < running_limit())
+                || running_on_graph(state, &ticket.graph_name) == 0
         }
     }
 }
@@ -138,15 +144,11 @@ fn ticket_is_eligible(
 /// Among eligible waiters, prefer the graph with the fewest running queries,
 /// then preserve FIFO order as the tie-breaker.
 fn next_eligible_waiter_index(state: &SchedulerState) -> Option<usize> {
-    if state.running.len() >= worker_limit() {
-        return None;
-    }
-
     state
         .waiting
         .iter()
         .enumerate()
-        .filter(|(index, ticket)| ticket_is_eligible(state, *index, ticket))
+        .filter(|(_, ticket)| ticket_is_eligible(state, ticket))
         .min_by_key(|(index, ticket)| {
             (
                 running_on_graph(state, &ticket.graph_name),
@@ -222,13 +224,7 @@ impl QueryPermit {
 
         // Fast path only when no older waiter exists. Once a queue forms, all
         // promotions use the same fairness rule.
-        if state.waiting.is_empty()
-            && state.running.len() < worker_limit()
-            && match mode {
-                QueryMode::Write => !graph_has_running_writer(&state, graph_name),
-                QueryMode::Read => !graph_has_running_writer(&state, graph_name),
-            }
-        {
+        if state.waiting.is_empty() && ticket_is_eligible(&state, &ticket) {
             return Ok(start_ticket(&mut state, ticket));
         }
 
@@ -259,9 +255,14 @@ impl QueryPermit {
                 SCHEDULER.available.notify_all();
                 return Err("Query cancelled while it waited in the queue".to_string());
             }
-            match give_up {
-                None => SCHEDULER.available.wait(&mut state),
-                Some(at) => {
+            // look again when a query ends (a notification), when one becomes long, or when it is time to give up
+            let look_again = next_slot_freed(&state);
+            match (give_up, look_again) {
+                (None, None) => SCHEDULER.available.wait(&mut state),
+                (None, Some(at)) => {
+                    SCHEDULER.available.wait_until(&mut state, at);
+                }
+                (Some(at), _) => {
                     if Instant::now() >= at {
                         state.waiting.retain(|entry| entry.id != id);
                         let blocker = state.running.iter().find(|entry| entry.info.graph_name == graph_name && entry.mode == QueryMode::Write)
@@ -271,7 +272,7 @@ impl QueryPermit {
                         SCHEDULER.available.notify_all();
                         return Err(format!("Query refused: it waited {} s in the queue behind {blocker}", enqueued.elapsed().as_secs()));
                     }
-                    SCHEDULER.available.wait_until(&mut state, at);
+                    SCHEDULER.available.wait_until(&mut state, look_again.map_or(at, |l| l.min(at)));
                 }
             }
         }
@@ -350,6 +351,27 @@ mod tests {
         }
     }
 
+    /// long reads filling every slot do not hold up a short read of the same graph
+    #[test]
+    fn a_long_query_gives_up_its_slot() {
+        let mut state = SchedulerState::default();
+        for id in 0..worker_limit() as u64 {
+            state.running.push(running(id, "hot", QueryMode::Read));
+        }
+        let short = waiting(1000, "hot", QueryMode::Read);
+        assert!(!ticket_is_eligible(&state, &short), "every slot is held by a query that has just begun");
+        assert!(next_slot_freed(&state).is_some(), "and the waiter knows when to look again");
+        state.running[0].info.start -= LONG;
+        assert!(ticket_is_eligible(&state, &short));
+        for id in 0..running_limit() as u64 {
+            let mut long = running(2000 + id, "hot", QueryMode::Read);
+            long.info.start -= LONG;
+            state.running.push(long);
+        }
+        assert!(!ticket_is_eligible(&state, &short), "there is still a limit to how many run at once");
+        assert!(ticket_is_eligible(&state, &waiting(1001, "cold", QueryMode::Read)));
+    }
+
     #[test]
     fn cold_graph_beats_hot_graph_when_both_are_waiting() {
         let mut state = SchedulerState::default();
@@ -370,7 +392,7 @@ mod tests {
         let mut state = SchedulerState::default();
         state.running.push(running(1, "g", QueryMode::Write));
         state.waiting.push_back(waiting(2, "g", QueryMode::Write));
-        assert!(!ticket_is_eligible(&state, 0, &state.waiting[0]));
+        assert!(!ticket_is_eligible(&state, &state.waiting[0]));
     }
 
     #[test]
@@ -379,16 +401,32 @@ mod tests {
         state.running.push(running(1, "g", QueryMode::Read));
         state.waiting.push_back(waiting(2, "g", QueryMode::Write));
         if worker_limit() > state.running.len() {
-            assert!(ticket_is_eligible(&state, 0, &state.waiting[0]));
+            assert!(ticket_is_eligible(&state, &state.waiting[0]));
         }
     }
 
     #[test]
-    fn waiting_writer_blocks_later_same_graph_reader() {
+    fn a_reader_starts_whatever_the_writers_of_its_graph_do() {
         let mut state = SchedulerState::default();
-        state.waiting.push_back(waiting(1, "g", QueryMode::Write));
-        state.waiting.push_back(waiting(2, "g", QueryMode::Read));
-        assert!(!ticket_is_eligible(&state, 1, &state.waiting[1]));
+        state.running.push(running(1, "g", QueryMode::Write));
+        state.waiting.push_back(waiting(2, "g", QueryMode::Write));
+        state.waiting.push_back(waiting(3, "g", QueryMode::Read));
+        assert_eq!(next_eligible_waiter_index(&state), Some(1), "the read runs; the second write waits for the first");
+    }
+
+    #[test]
+    fn long_reads_in_every_slot_hold_up_neither_writes_nor_other_graphs() {
+        let mut state = SchedulerState::default();
+        for id in 0..worker_limit() as u64 {
+            state.running.push(running(id, "hot", QueryMode::Read));
+        }
+        state.waiting.push_back(waiting(100, "hot", QueryMode::Read));
+        assert_eq!(next_eligible_waiter_index(&state), None, "one more read of the busy graph waits");
+        state.waiting.push_back(waiting(101, "hot", QueryMode::Write));
+        assert_eq!(next_eligible_waiter_index(&state), Some(1), "its write does not");
+        state.waiting.pop_back();
+        state.waiting.push_back(waiting(102, "cold", QueryMode::Read));
+        assert_eq!(next_eligible_waiter_index(&state), Some(1), "nor does another graph's read");
     }
 
     #[test]
@@ -397,7 +435,7 @@ mod tests {
         state.running.push(running(1, "a", QueryMode::Write));
         state.waiting.push_back(waiting(2, "b", QueryMode::Read));
         if worker_limit() > state.running.len() {
-            assert!(ticket_is_eligible(&state, 0, &state.waiting[0]));
+            assert!(ticket_is_eligible(&state, &state.waiting[0]));
         }
     }
 

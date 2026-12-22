@@ -1394,9 +1394,55 @@ fn run_query(
     };
 
     match result {
-        Ok(output) => json_response(200, query_output_json(&request.graph, output)),
+        Ok(output) => raw_response(200, "application/json; charset=utf-8", query_output_body(&request.graph, &output)),
         Err(err) => error_response(400, "cypher_error", &err),
     }
+}
+
+/// A result value written as JSON straight from its typed form; the same text `wire_value_json` gives.
+struct AsJson<'a>(&'a WireValue);
+
+impl serde::Serialize for AsJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            WireValue::Null => to.serialize_unit(),
+            WireValue::Bool(v) => to.serialize_bool(*v),
+            WireValue::Int(v) => to.serialize_i64(*v),
+            WireValue::Float(v) => to.serialize_f64(*v),
+            WireValue::String(v) => to.serialize_str(v),
+            WireValue::List(values) => to.collect_seq(values.iter().map(AsJson)),
+            other => wire_value_json(other).serialize(to),
+        }
+    }
+}
+
+struct RowAsJson<'a>(&'a [WireValue]);
+
+impl serde::Serialize for RowAsJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq(self.0.iter().map(AsJson))
+    }
+}
+
+/// `query_output_json` as text, without building a JSON tree of the rows first (a page of a plug-in's graph read is
+/// 10,000 rows of 700 bytes, and is read again and again).
+pub(crate) fn query_output_body(graph: &str, output: &QueryOutput) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        columns: &'a [String],
+        graph: &'a str,
+        graph_version: u64,
+        rows: Vec<RowAsJson<'a>>,
+        stats: JsonValue,
+    }
+    serde_json::to_vec(&Body {
+        columns: &output.columns,
+        graph,
+        graph_version: output.graph_version,
+        rows: output.wire_rows.iter().map(|row| RowAsJson(row)).collect(),
+        stats: stats_json(&output.stats),
+    })
+    .expect("a query result serializes")
 }
 
 pub(crate) fn query_output_json(graph: &str, output: QueryOutput) -> JsonValue {

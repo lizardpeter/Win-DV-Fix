@@ -22,6 +22,11 @@
 //!            host.transaction(ptr, len) -> i64                {"queries": [{"cypher", "read_only"}]} applied atomically
 //!            host.now_ms() -> i64
 //!            host.log(ptr, len)
+//! A module that also exports a function `plugin_keeps_state_in_memory` states that, between calls, everything it knows is in
+//! its linear memory (no other mutable globals, no table changes). The host then writes that memory to disk when the
+//! instance is idle and puts it back when the instance is next built (see `images` below), so state that took minutes to
+//! work out survives a server restart. The plug-in must check for itself what has happened to the graph since, as it must
+//! between any two calls.
 //! An instance lives on between calls for the same (plug-in, graph), so a plug-in may keep state in memory (and
 //! check the graph's version itself); calls on one instance run one at a time.
 
@@ -92,6 +97,39 @@ struct HostState {
     log: Vec<String>,
 }
 
+/// One (plug-in, graph): its instance, and how much work its memory holds that no image on disk does.
+#[derive(Default)]
+struct Slot {
+    live: Mutex<Option<Live>>,
+    unsaved: Mutex<Unsaved>,
+}
+
+#[derive(Default)]
+struct Unsaved {
+    /// time spent in calls since the last image was written or read
+    work: Duration,
+    last_call: Option<Instant>,
+}
+
+/// An image is worth writing once calls have put this much work into the memory...
+const IMAGE_WORK: Duration = Duration::from_secs(5);
+/// ...and the instance has had no call for this long (writing one keeps the instance busy for a few seconds).
+const IMAGE_IDLE: Duration = Duration::from_secs(20);
+const KEEPS_STATE: &str = "plugin_keeps_state_in_memory";
+const WASM_PAGE: usize = 65536;
+
+/// The first line of an image file; the memory follows, compressed, with a checksum.
+#[derive(Serialize, Deserialize)]
+struct ImageHead {
+    format: u32,
+    /// the module it was taken from: another build lays its memory out differently
+    sha256: String,
+    graph: String,
+    /// the graph's log position when it was taken. A graph that is behind it is not the graph it was taken from.
+    graph_sequence: u64,
+    memory_bytes: usize,
+}
+
 struct Live {
     store: Store<HostState>,
     memory: Memory,
@@ -99,6 +137,8 @@ struct Live {
     free: Func,
     instance: Instance,
     wide: bool,
+    /// the graph's log position before the last call: what the memory knows about the graph is at least this old
+    graph_sequence: u64,
 }
 
 /// a pointer-sized argument in the module's ABI
@@ -128,7 +168,7 @@ pub struct PluginHost {
     dir: PathBuf,
     engine: Engine,
     plugins: Mutex<HashMap<String, Arc<Loaded>>>,
-    live: Mutex<HashMap<(String, String), Arc<Mutex<Option<Live>>>>>,
+    live: Mutex<HashMap<(String, String), Arc<Slot>>>,
     /// the calls now waiting for or running in an instance: (id, plug-in, function, graph, since, running). Read by
     /// `calls_in_progress` for /v1/running; this lock is held only to push, flip and remove an entry.
     calls: Mutex<Vec<(u64, String, String, String, Instant, bool)>>,
@@ -144,7 +184,17 @@ pub fn open(data_dir: &Path) -> Result<&'static PluginHost, String> {
     }
     let h = PluginHost::new(data_dir)?;
     let _ = HOST.set(h);
-    Ok(HOST.get().expect("plugin host set"))
+    let host = HOST.get().expect("plugin host set");
+    std::thread::Builder::new()
+        .name("plugin-images".into())
+        .spawn(move || {
+            while !host.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(5));
+                host.save_images(IMAGE_IDLE);
+            }
+        })
+        .map_err(|e| format!("plugin image thread: {e}"))?;
+    Ok(host)
 }
 
 pub fn get() -> Option<&'static PluginHost> {
@@ -341,10 +391,120 @@ impl PluginHost {
     /// Forget every instance of a plug-in, or of every plug-in on a graph (after the graph is deleted).
     pub fn drop_instances(&self, plugin: &str) {
         self.live.lock().retain(|(p, _), _| p != plugin);
+        self.delete_images(|p, _| p == plugin);
     }
 
     pub fn drop_graph(&self, graph: &str) {
         self.live.lock().retain(|(_, g), _| g != graph);
+        self.delete_images(|_, g| g == graph);
+    }
+
+    fn image_path(&self, plugin: &str, graph: &str) -> PathBuf {
+        let hex: String = graph.bytes().map(|b| format!("{b:02x}")).collect();
+        self.dir.join("images").join(format!("{plugin}.{hex}.image"))
+    }
+
+    fn delete_images(&self, which: impl Fn(&str, &str) -> bool) {
+        let Ok(dir) = fs::read_dir(self.dir.join("images")) else { return };
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let mut parts = name.split('.');
+            let (Some(plugin), Some(hex)) = (parts.next(), parts.next()) else { continue };
+            let bytes: Option<Vec<u8>> = (0..hex.len() / 2).map(|i| hex.get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
+            if bytes.and_then(|b| String::from_utf8(b).ok()).is_some_and(|graph| which(plugin, &graph)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Write the memory of every instance that has been idle this long and holds work no image has. Called now and then,
+    /// and at shutdown with no idle time asked for.
+    pub fn save_images(&self, idle: Duration) {
+        let slots: Vec<((String, String), Arc<Slot>)> = self.live.lock().iter().map(|(k, s)| (k.clone(), Arc::clone(s))).collect();
+        for ((plugin, graph), slot) in slots {
+            {
+                let unsaved = slot.unsaved.lock();
+                if unsaved.work < IMAGE_WORK || unsaved.last_call.is_none_or(|t| t.elapsed() < idle) {
+                    continue;
+                }
+            }
+            let Some(loaded) = self.plugins.lock().get(&plugin).cloned() else { continue };
+            // a call in progress: not idle after all
+            let Some(mut guard) = slot.live.try_lock() else { continue };
+            let Some(live) = guard.as_mut() else { continue };
+            if live.instance.get_func(&mut live.store, KEEPS_STATE).is_none() || live.graph_sequence == 0 {
+                slot.unsaved.lock().work = Duration::ZERO;
+                continue;
+            }
+            let began = Instant::now();
+            match self.write_image(&loaded, &graph, live) {
+                Ok(bytes) => eprintln!("plug-in {plugin} on graph {graph}: saved its memory ({} MB, {bytes} bytes on disk, {} ms)",
+                    live.memory.data_size(&live.store) >> 20, began.elapsed().as_millis()),
+                Err(e) => eprintln!("plug-in {plugin} on graph {graph}: could not save its memory: {e}"),
+            }
+            // also after a failure: the next try is after as much work again, not every few seconds
+            slot.unsaved.lock().work = Duration::ZERO;
+        }
+    }
+
+    fn write_image(&self, loaded: &Loaded, graph: &str, live: &Live) -> Result<u64, String> {
+        use std::io::Write;
+        let path = self.image_path(&loaded.info.name, graph);
+        let tmp = path.with_extension("tmp");
+        let failed = |e: std::io::Error| format!("write {}: {e}", tmp.display());
+        fs::create_dir_all(path.parent().expect("image directory")).map_err(failed)?;
+        let data = live.memory.data(&live.store);
+        let head = ImageHead {
+            format: 1,
+            sha256: loaded.info.sha256.clone(),
+            graph: graph.to_string(),
+            graph_sequence: live.graph_sequence,
+            memory_bytes: data.len(),
+        };
+        let mut file = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp).map_err(failed)?);
+        file.write_all(&serde_json::to_vec(&head).map_err(|e| e.to_string())?).and_then(|()| file.write_all(b"\n")).map_err(failed)?;
+        let mut to = zstd::stream::write::Encoder::new(file, 1).map_err(failed)?;
+        to.include_checksum(true).map_err(failed)?;
+        to.write_all(data).map_err(failed)?;
+        let file = to.finish().and_then(|mut w| w.flush().map(|()| w)).map_err(failed)?.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(failed)?;
+        let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        drop(file);
+        fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
+        Ok(bytes)
+    }
+
+    /// Put the saved memory of (plug-in, graph) into a new instance, if there is one that belongs to this build and graph.
+    /// Ok when there is none, or none that fits. Err: the memory may be partly written.
+    fn read_image(&self, loaded: &Loaded, graph_name: &str, graph: &NativeGraph, live: &mut Live) -> Result<(), String> {
+        use std::io::{BufRead, Read};
+        if live.instance.get_func(&mut live.store, KEEPS_STATE).is_none() {
+            return Ok(());
+        }
+        let path = self.image_path(&loaded.info.name, graph_name);
+        let Ok(file) = fs::File::open(&path) else { return Ok(()) };
+        let began = Instant::now();
+        let mut file = std::io::BufReader::with_capacity(1 << 20, file);
+        let mut line = Vec::new();
+        file.by_ref().take(1 << 16).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+        let head: ImageHead = serde_json::from_slice(&line).map_err(|e| format!("header: {e}"))?;
+        if head.format != 1 || head.sha256 != loaded.info.sha256 || head.graph != graph_name || head.graph_sequence > graph.log_sequence() {
+            return Ok(());
+        }
+        let now = live.memory.data_size(&live.store);
+        if head.memory_bytes > now {
+            let pages = (head.memory_bytes - now).div_ceil(WASM_PAGE);
+            live.memory.grow(&mut live.store, pages as u64).map_err(|e| format!("grow to {} bytes: {e}", head.memory_bytes))?;
+        }
+        let mut from = zstd::stream::read::Decoder::with_buffer(file).map_err(|e| e.to_string())?;
+        let data = live.memory.data_mut(&mut live.store);
+        from.read_exact(&mut data[..head.memory_bytes]).map_err(|e| format!("read {}: {e}", path.display()))?;
+        // to the end of the stream, where its checksum is verified
+        if from.read(&mut [0u8; 1]).map_err(|e| format!("read {}: {e}", path.display()))? != 0 {
+            return Err(format!("{} holds more than its header says", path.display()));
+        }
+        eprintln!("plug-in {} on graph {graph_name}: memory restored ({} MB, {} ms)", loaded.info.name, head.memory_bytes >> 20, began.elapsed().as_millis());
+        Ok(())
     }
 
     fn instantiate(&self, loaded: &Loaded, graph_name: &str) -> Result<Live, String> {
@@ -393,7 +553,7 @@ impl PluginHost {
         let memory = instance.get_memory(&mut store, "memory").ok_or("no exported memory")?;
         let alloc = instance.get_func(&mut store, "plugin_alloc").ok_or("no plugin_alloc")?;
         let free = instance.get_func(&mut store, "plugin_free").ok_or("no plugin_free")?;
-        Ok(Live { store, memory, alloc, free, instance, wide })
+        Ok(Live { store, memory, alloc, free, instance, wide, graph_sequence: 0 })
     }
 
     /// Run `api_<function>` of a plug-in against one graph with JSON input. `may_write`: the caller holds write scope.
@@ -415,7 +575,7 @@ impl PluginHost {
             .live
             .lock()
             .entry((plugin.to_string(), graph_name.to_string()))
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .or_default()
             .clone();
         // One call at a time runs in an instance. The wait for it is the call's own time limit: it used to be unbounded, so
         // every call queued silently behind one that never returned (2026-12-20). Both waiting and running calls are listed.
@@ -426,19 +586,28 @@ impl PluginHost {
         struct Listed<'a>(&'a Mutex<Vec<(u64, String, String, String, Instant, bool)>>, u64);
         impl Drop for Listed<'_> { fn drop(&mut self) { self.0.lock().retain(|c| c.0 != self.1); } }
         let _listed = Listed(&self.calls, call_id);
-        let Some(mut guard) = slot.try_lock_for(std::time::Duration::from_millis(limit_ms)) else {
+        let Some(mut guard) = slot.live.try_lock_for(std::time::Duration::from_millis(limit_ms)) else {
             let ahead = self.calls.lock().iter().find(|c| c.5 && c.1 == plugin && c.3 == graph_name)
                 .map(|c| format!("{}.{} (running {} s)", c.1, c.2, c.4.elapsed().as_secs())).unwrap_or_else(|| "another call".to_string());
             return Err(format!("the plug-in call waited {} s for {ahead} on graph {graph_name} and was not started", limit_ms / 1000));
         };
         if let Some(c) = self.calls.lock().iter_mut().find(|c| c.0 == call_id) { c.4 = Instant::now(); c.5 = true; }
-        if guard.is_none() {
-            *guard = Some(self.instantiate(&loaded, graph_name)?);
-        }
         let started = Instant::now();
+        if guard.is_none() {
+            let mut live = self.instantiate(&loaded, graph_name)?;
+            if let Some(g) = &graph
+                && let Err(e) = self.read_image(&loaded, graph_name, g, &mut live)
+            {
+                // it may be half written into the memory: start from a fresh instance
+                eprintln!("plug-in {plugin} on graph {graph_name}: its saved memory is not used: {e}");
+                live = self.instantiate(&loaded, graph_name)?;
+            }
+            *guard = Some(live);
+        }
         let deadline_ticks = (limit_ms / TICK.as_millis() as u64).max(1);
         let result = {
             let live = guard.as_mut().expect("instance");
+            live.graph_sequence = graph.as_ref().map_or(0, |g| g.log_sequence());
             live.store.data_mut().graph = graph;
             live.store.data_mut().may_write = may_write;
             live.store.data_mut().log.clear();
@@ -451,6 +620,11 @@ impl PluginHost {
             (r, log)
         };
         let (r, log) = result;
+        {
+            let mut unsaved = slot.unsaved.lock();
+            unsaved.work += started.elapsed();
+            unsaved.last_call = Some(Instant::now());
+        }
         match r {
             Ok(output) => Ok(CallResult { output, log, elapsed_ms: started.elapsed().as_millis() as u64 }),
             Err(e) => {
@@ -594,7 +768,7 @@ fn host_log(c: &mut Caller<'_, HostState>, ptr: u64, len: u64) {
 fn host_query_call(c: &mut Caller<'_, HostState>, ptr: u64, len: u64, read_only: i32) -> wasmtime::Result<i64> {
     let cypher = String::from_utf8(read_guest(c, ptr, len)?).map_err(|_| wasmtime::Error::msg("query text is not UTF-8"))?;
     let out = host_query(c.data(), &cypher, read_only != 0);
-    write_guest(c, &serde_json::to_vec(&out)?)
+    write_guest(c, &out)
 }
 
 fn host_transaction_call(c: &mut Caller<'_, HostState>, ptr: u64, len: u64) -> wasmtime::Result<i64> {
@@ -603,17 +777,18 @@ fn host_transaction_call(c: &mut Caller<'_, HostState>, ptr: u64, len: u64) -> w
     write_guest(c, &serde_json::to_vec(&out)?)
 }
 
-fn host_query(st: &HostState, cypher: &str, read_only: bool) -> JsonValue {
+fn host_query(st: &HostState, cypher: &str, read_only: bool) -> Vec<u8> {
+    let failed = |e: String| json!({"error": e}).to_string().into_bytes();
     let Some(graph) = &st.graph else {
-        return json!({"error": format!("graph {} does not exist", st.graph_name)});
+        return failed(format!("graph {} does not exist", st.graph_name));
     };
     if !read_only && !st.may_write {
-        return json!({"error": "this call has read-only scope"});
+        return failed("this call has read-only scope".into());
     }
     let r = if read_only { graph.query_read_only(cypher) } else { graph.query(cypher) };
     match r {
-        Ok(o) => crate::api::query_output_json(&st.graph_name, o),
-        Err(e) => json!({"error": e}),
+        Ok(o) => crate::api::query_output_body(&st.graph_name, &o),
+        Err(e) => failed(e),
     }
 }
 

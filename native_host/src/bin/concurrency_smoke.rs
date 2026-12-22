@@ -69,8 +69,8 @@ fn main() -> Result<(), String> {
                     let out = graph.query_read_only(
                         "MATCH (n:Counter {id:0}) RETURN n.value",
                     )?;
-                    if out.rows.len() != 1 || out.rows[0].len() != 1 {
-                        return Err(format!("unexpected concurrent read result: {:?}", out.rows));
+                    if out.rows().len() != 1 || out.rows()[0].len() != 1 {
+                        return Err(format!("unexpected concurrent read result: {:?}", out.rows()));
                     }
                 }
                 Ok(())

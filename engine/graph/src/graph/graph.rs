@@ -224,6 +224,7 @@ impl Plan {
 /// Detailed memory usage breakdown returned by [`Graph::memory_usage_report`].
 ///
 /// All sizes are in bytes; the command handler converts to megabytes.
+#[derive(Clone)]
 pub struct MemoryUsageReport {
     pub label_matrices_sz: usize,
     pub relation_matrices_sz: usize,
@@ -513,10 +514,12 @@ fn populate_index_batch(
                     return;
                 }
 
-                let Some(graph) = indexer.get_graph() else {
-                    // Graph not yet committed — reschedule this batch.
-                    // MvccGraph::commit() will set the indexer's graph
-                    // reference, so the next attempt will find it.
+                let Some(graph) = indexer.get_graph().filter(|_| !indexer.change_is_open()) else {
+                    // Either no version is committed yet, or a write has
+                    // changed the indexes and not finished: this batch reads
+                    // the committed version, and would put its values over
+                    // the ones the write indexed. The write's commit or
+                    // rollback ends the wait.
                     drop(guard);
                     drop(lock);
                     std::thread::sleep(Duration::from_millis(1));
@@ -664,14 +667,18 @@ fn populate_index_batch(
 
                 if !batch.is_empty() {
                     progress += batch.len() as u64;
-                    let mut add_docs = HashMap::new();
-                    add_docs.insert(label.clone(), batch);
-                    indexer.commit(&mut add_docs, &mut HashMap::new());
+                    indexer.populate(&label, batch);
                     indexer.update_progress(&label, progress);
                 }
 
                 if exhausted {
                     indexer.release_population_ticket(&ticket);
+                    // the version readers now start on begins to use the index
+                    let g = graph.borrow();
+                    match kind {
+                        IndexKind::Node => g.node_indexer.use_populated(&label),
+                        IndexKind::Edge => g.edge_indexer.use_populated(&label),
+                    }
                 } else {
                     do_recurse = true;
                 }
@@ -951,8 +958,8 @@ impl Graph {
             attrs_name,
             node_attrs,
             relationship_attrs,
-            node_indexer: self.node_indexer.clone(),
-            edge_indexer: self.edge_indexer.clone(),
+            node_indexer: self.node_indexer.fork(),
+            edge_indexer: self.edge_indexer.fork(),
             node_labels: self.node_labels.clone(),
             node_labels_index: self.node_labels_index.clone(),
             relationship_types: self.relationship_types.clone(),
@@ -3285,7 +3292,7 @@ impl Graph {
 
     /// Synchronously populate all pending indexes.
     /// Used after RDB load when the graph is fully constructed.
-    pub fn populate_indexes_sync(&mut self) {
+    pub fn populate_indexes_sync(&self) {
         let node_snapshots = self.node_indexer.acquire_population_snapshots();
         for snapshot in node_snapshots {
             let label = snapshot.ticket.label().clone();
@@ -3319,9 +3326,7 @@ impl Graph {
                     }
                 }
                 if !batch.is_empty() {
-                    let mut add_docs = HashMap::new();
-                    add_docs.insert(label.clone(), batch);
-                    self.node_indexer.commit(&mut add_docs, &mut HashMap::new());
+                    self.node_indexer.populate(&label, batch);
                 }
             }
             self.node_indexer
@@ -3360,29 +3365,14 @@ impl Graph {
                     }
                 }
                 if !batch.is_empty() {
-                    let mut add_docs = HashMap::new();
-                    add_docs.insert(type_name.clone(), batch);
-                    self.edge_indexer.commit(&mut add_docs, &mut HashMap::new());
+                    self.edge_indexer.populate(&type_name, batch);
                 }
             }
             self.edge_indexer
                 .release_population_ticket(&snapshot.ticket);
         }
-    }
-
-    /// The indexer serialization locks, cloned so a caller can take them **before**
-    /// borrowing the graph.
-    ///
-    /// That is the order `populate_index_batch` uses (indexer lock held across its
-    /// graph borrow), so anything that needs a *mutable* borrow of the same version —
-    /// the index undo path — must take these first or the two collide, which
-    /// `AtomicRefCell` reports by panicking.
-    #[must_use]
-    pub fn index_locks(&self) -> (Arc<Mutex<()>>, Arc<Mutex<()>>) {
-        (
-            self.node_indexer.write_lock(),
-            self.edge_indexer.write_lock(),
-        )
+        self.node_indexer.settle(None);
+        self.edge_indexer.settle(None);
     }
 
     /// Write node index documents to RediSearch, taking the node indexer lock.
@@ -3396,18 +3386,6 @@ impl Graph {
         self.commit_index_kind(&guard, IndexKind::Node, index_add_docs, remove_docs);
     }
 
-    /// As [`Self::commit_index`], for a caller that already holds the node indexer
-    /// lock from [`Self::index_locks`] — which it must, to have borrowed the graph in
-    /// the sanctioned order.
-    pub fn commit_index_locked(
-        &mut self,
-        guard: &MutexGuard<'_, ()>,
-        index_add_docs: &mut FxHashMap<u64, RoaringTreemap>,
-        remove_docs: &mut FxHashMap<u64, RoaringTreemap>,
-    ) {
-        self.commit_index_kind(guard, IndexKind::Node, index_add_docs, remove_docs);
-    }
-
     /// Write edge index documents to RediSearch, taking the edge indexer lock.
     pub fn commit_edge_index(
         &mut self,
@@ -3419,9 +3397,7 @@ impl Graph {
         self.commit_edge_index_locked(&guard, index_add_edge_docs, remove_edge_docs);
     }
 
-    /// As [`Self::commit_edge_index`], for a caller already holding the edge indexer
-    /// lock from [`Self::index_locks`].
-    pub fn commit_edge_index_locked(
+    fn commit_edge_index_locked(
         &mut self,
         _guard: &MutexGuard<'_, ()>,
         index_add_edge_docs: &mut FxHashMap<u64, RoaringTreemap>,
@@ -3642,8 +3618,9 @@ impl Graph {
         &self,
         label: &Arc<String>,
         query: IndexQuery<Value>,
+        first: Option<(usize, bool)>,
     ) -> impl Iterator<Item = NodeId> + use<> {
-        self.node_indexer.query(label, query).map(NodeId)
+        self.node_indexer.query(label, query, first).map(NodeId)
     }
 
     #[must_use]
@@ -4224,9 +4201,11 @@ impl Graph {
         self.edge_indexer.cancel();
     }
 
-    /// Takes `&self` (not `&mut self`): it only publishes the graph
-    /// reference into the node/edge indexers' own `Mutex`-guarded fields,
-    /// via `Indexer::set_graph`. This lets `MvccGraph::commit()` call it
+    /// Publish this version's indexes: freeze its view of them and make
+    /// `graph` the version background population reads (`Indexer::settle`).
+    ///
+    /// Takes `&self` (not `&mut self`): it only touches the node/edge
+    /// indexers' own synchronized fields. This lets `MvccGraph::commit()` call it
     /// through an immutable borrow of the graph, so the background index
     /// population thread's own immutable borrows of the same
     /// `AtomicRefCell<Graph>` are never blocked by (or racing against) a
@@ -4235,8 +4214,20 @@ impl Graph {
         &self,
         graph: Arc<AtomicRefCell<Self>>,
     ) {
-        self.node_indexer.set_graph(graph.clone());
-        self.edge_indexer.set_graph(graph);
+        self.node_indexer.settle(Some(graph.clone()));
+        self.edge_indexer.settle(Some(graph));
+    }
+
+    /// Undo what an uncommitted write did to the indexes this version shares with it (see `Indexer::abort_change`).
+    pub fn abort_index_change(&self) {
+        self.node_indexer.abort_change();
+        self.edge_indexer.abort_change();
+    }
+
+    /// True while an index is still being built in the background.
+    #[must_use]
+    pub fn is_populating_indexes(&self) -> bool {
+        self.node_indexer.is_populating() || self.edge_indexer.is_populating()
     }
 
     /// Build a materialized boolean adjacency matrix filtered by relationship types.

@@ -1029,6 +1029,10 @@ impl GraphCatalog {
                 return Err("graph is busy; retry the restore after active queries complete".to_string());
             }
             drop(graph);
+            // what a plug-in's memory holds is about the graph that is going away
+            if let Some(host) = crate::plugin_host::get() {
+                host.drop_graph(destination);
+            }
         }
         let was_failed = self.failed.write().remove(destination);
 
@@ -1130,11 +1134,7 @@ impl GraphCatalog {
 
     pub fn delete(&self, name: &str) -> Result<bool, String> {
         let _lifecycle = self.lifecycle.lock();
-        let removed = self.delete_locked(name);
-        if let Some(host) = crate::plugin_host::get() {
-            host.drop_graph(name);
-        }
-        removed
+        self.delete_locked(name)
     }
 
     fn delete_locked(&self, name: &str) -> Result<bool, String> {
@@ -1149,6 +1149,9 @@ impl GraphCatalog {
             return Err("graph is busy; retry GRAPH.DELETE after active queries complete".to_string());
         }
         drop(graph);
+        if let Some(host) = crate::plugin_host::get() {
+            host.drop_graph(name);
+        }
 
         let wal = self.wal_path(name);
         remove_graph_files(&self.graph_dir, &wal)?;
@@ -2638,7 +2641,7 @@ fn graph_is_blank(graph: &NativeGraph) -> bool {
         graph
             .query_read_only(q)
             .ok()
-            .and_then(|out| out.rows.first().and_then(|r| r.first()).cloned())
+            .and_then(|out| out.rows().first().and_then(|r| r.first()).cloned())
     };
     count("MATCH (n) RETURN count(n)").as_deref() == Some("Int(0)")
         && count("MATCH ()-[r]->() RETURN count(r)").as_deref() == Some("Int(0)")

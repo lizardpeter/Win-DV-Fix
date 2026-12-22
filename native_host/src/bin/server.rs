@@ -104,6 +104,10 @@ fn install_graceful_shutdown(catalog: Arc<GraphCatalog>) -> Result<(), String> {
             }
         }
 
+        if let Some(host) = falkordb_native_host::plugin_host::get() {
+            host.save_images(Duration::ZERO);
+        }
+
         if failed {
             eprintln!(
                 "One or more shutdown checkpoints failed; durable WAL files remain available for restart recovery."

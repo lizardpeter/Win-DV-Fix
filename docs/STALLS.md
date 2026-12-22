@@ -36,12 +36,38 @@ reproduces it. Which read it was on the day is not known: nothing could be inspe
 
 A cancelled or timed-out query stops at the engine's next deadline check, or at once if it is waiting for the commit lock.
 
+## The redesign of 2026-12-21: nothing waits for anything it does not need
+
+The limits above bounded the waits. These changes remove them.
+
+| | Bounded | Now |
+|---|---|---|
+| A read while a write runs on its graph | queued behind the write | starts at once, on the last committed version |
+| A write at commit while reads run | waits up to its deadline | publishes at once; running reads keep the version they started on |
+| A short read while long queries fill the worker slots | waits for one of them to end | a query past 250 ms gives its slot up |
+| `/v1/overview` | waits for each graph | reads the current version and a cached memory figure; takes no lock a query holds |
+| A checkpoint | held the writer slot while the image was written | writes the image from a version; writes go on, and the log keeps the ones made meanwhile |
+
+**How.** Every graph version now carries a frozen view of its indexes (`engine/graph/src/index/store.rs`: persistent maps, and
+vectors kept by slot), so an index lookup and the graph it is about always belong to the same version. A writer changes one
+working copy (`begin_change`), and either publishes it with the new version (`settle`) or throws it away (`abort_change`). The
+writer slot is separate from the pointer readers take (`Writer` and `current()` in `native_host/src/lib.rs`). The undo log and
+the published-change log the shared index needed are gone.
+
+Tests (`stall_tests`): readers against an index and a full scan of the same version under a running writer; a write that commits
+while an endless read runs; writes made during checkpoints survive recovery; recovery repeated from one folder.
+
+**Pages.** `MATCH (n:L) WHERE n.k > $last RETURN ... ORDER BY n.k LIMIT 10000` with an index on `k` reads its page in key order and
+stops (559 ms to 33 ms a page at 443,000 nodes). It used to fetch and sort the whole label for every page, which was most of
+the 95 to 145 s a plug-in took to read the graph after a restart.
+
+**Restart.** A plug-in that exports `plugin_keeps_state_in_memory` has its memory saved (compressed, under `plugins/images/`)
+once it has been idle for a while and when the server stops, and put back when it is next called. An image belongs to one
+plug-in build and one graph; another build, a deleted graph or a restored one drops it. The plug-in checks for itself what was
+written since (kweb: the write stamps).
+
 ## Not changed
 
-- A read still cannot start while a write is running on its graph, and a write at commit still waits for running reads. Both
-  waits are bounded now; removing them (readers that never touch a lock a writer holds) is a larger change to the storage
-  layer.
-- The bulk-insert commit after its checkpoint is published still takes index publication without a limit of its own; it is
-  bounded by the reads' deadlines.
+- Writes to one graph still run one after another.
 - A database call made from inside a plug-in call is bounded by the default deadlines above, not by the plug-in call's own.
 - A client that disconnects does not cancel its query.

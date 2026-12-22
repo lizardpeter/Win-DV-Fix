@@ -115,7 +115,7 @@ fn build_graph(graph: &NativeGraph) -> Result<(), String> {
 }
 
 fn rows(graph: &NativeGraph, q: &str) -> Result<Vec<Vec<String>>, String> {
-    Ok(graph.query(q).map_err(|e| format!("{q}: {e}"))?.rows)
+    Ok(graph.query(q).map_err(|e| format!("{q}: {e}"))?.rows())
 }
 
 fn run_cases(graph: &NativeGraph, label: &str) -> Result<usize, String> {
@@ -257,7 +257,7 @@ fn run_semantics(indexed: bool) -> Result<usize, String> {
         Err(e) if e.contains("WITH clause is required") => println!("ok   [semantics] MATCH after OPTIONAL MATCH is refused"),
         other => {
             failures += 1;
-            println!("FAIL [semantics] MATCH after OPTIONAL MATCH: {:?}", other.map(|o| o.rows));
+            println!("FAIL [semantics] MATCH after OPTIONAL MATCH: {:?}", other.map(|o| o.rows()));
         }
     }
     for (q, want) in SEMANTICS {

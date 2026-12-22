@@ -41,7 +41,7 @@ use crate::effects::EffectsBuffer;
 use crate::{
     graph::graph::{Graph, LabelId, NodeId, RelationshipId},
     identifier_limits::validate_identifier_len,
-    index::indexer::{IndexOptions, IndexType, TextIndexOptions, VectorIndexOptions},
+    index::indexer::{IndexOptions, IndexQuery, IndexType, TextIndexOptions, VectorIndexOptions},
     parser::ast::{ExprIR, QueryExpr, Variable},
     planner::IR,
     runtime::{
@@ -390,6 +390,26 @@ impl ReturnNames for DynNode<'_, IR> {
     }
 }
 
+/// A sort key that is a variable, or one property of a variable.
+struct SortedOn<'p> {
+    property: Option<&'p Arc<String>>,
+    of: &'p Variable,
+}
+
+impl<'p> SortedOn<'p> {
+    fn of(expr: &'p QueryExpr<Variable>) -> Option<Self> {
+        let root = expr.root();
+        match root.data() {
+            ExprIR::Variable(of) => Some(Self { property: None, of }),
+            ExprIR::Property(property) if root.num_children() == 1 => match root.child(0).data() {
+                ExprIR::Variable(of) => Some(Self { property: Some(property), of }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 impl<'a> Runtime<'a> {
     #[inline]
     pub fn inspect_batch(
@@ -511,27 +531,6 @@ impl<'a> Runtime<'a> {
     #[must_use]
     pub fn write_escalation(&self) -> &'a dyn crate::locks::WriteEscalation {
         self.write_escalation
-    }
-
-    /// Undo the index documents earlier `Commit`s published, after this query
-    /// failed. See [`Pending::resync_published_indexes`].
-    pub fn resync_published_indexes(
-        &self,
-        committed: &Arc<AtomicRefCell<Graph>>,
-    ) {
-        self.pending
-            .borrow_mut()
-            .resync_published_indexes(committed, &self.g);
-    }
-
-    /// Carry the index documents `earlier` published into this runtime's undo log (see
-    /// [`Pending::absorb_published_from`]): used when several queries form one transaction.
-    pub fn carry_published_from(
-        &self,
-        earlier: &Runtime<'_>,
-    ) {
-        let mut theirs = earlier.pending.borrow_mut();
-        self.pending.borrow_mut().absorb_published_from(&mut theirs);
     }
 
     /// Write this `Commit`'s index documents to RediSearch. Writer mode only.
@@ -673,6 +672,55 @@ impl<'a> Runtime<'a> {
     ) -> Option<usize> {
         self.effective_limit(idx)
             .map(|l| l.saturating_add(self.effective_skip(idx)))
+    }
+
+    /// For an index scan whose rows end in `ORDER BY n.key [DESC] LIMIT k` with nothing between that drops or adds rows: how
+    /// many rows of the first keys are enough (`limit + skip`), and whether the order is descending. The scan may then
+    /// return the ids of the first keys only, ties included; the Sort and Limit above it still run and give the same rows.
+    ///
+    /// Reading a label page by page (`WHERE n.key > last ORDER BY n.key LIMIT 10000`) sorted everything that was left for
+    /// every page: 0.4 to 1 s a page at 443,000 nodes.
+    fn first_keys_enough(
+        &self,
+        idx: NodeIdx<Dyn<IR>>,
+        node: &crate::parser::ast::QueryNode<Arc<String>, Variable>,
+        key: &Arc<String>,
+    ) -> Option<(usize, bool)> {
+        if node.labels.len() != 1 {
+            return None;
+        }
+        let mut projects = Vec::new();
+        let mut cur = idx;
+        let (sort, descending, mut var) = loop {
+            let parent = self.plan.node(cur).parent()?;
+            match parent.data() {
+                IR::Project { exprs, copies } => projects.push((exprs, copies)),
+                IR::Sort(by) => {
+                    let (expr, descending) = by.first()?;
+                    break (parent.idx(), *descending, SortedOn::of(expr)?);
+                }
+                _ => return None,
+            }
+            cur = parent.idx();
+        };
+        // follow the sorted value down through the projections to a property of the scanned node
+        for (exprs, copies) in projects.into_iter().rev() {
+            let at = var.of.id;
+            if let Some((_, expr)) = exprs.iter().find(|(v, _)| v.id == at) {
+                let below = SortedOn::of(expr)?;
+                if var.property.is_some() && below.property.is_some() {
+                    return None;
+                }
+                var = SortedOn { property: var.property.or(below.property), of: below.of };
+            } else {
+                let (from, _) = copies.iter().find(|(_, v)| v.id == at)?;
+                var.of = from;
+            }
+        }
+        if var.of.id != node.alias.id || var.property? != key {
+            return None;
+        }
+        self.record_cap(sort).map(|k| (k, descending))
     }
 
     /// Returns the IR child indices that must be built before `idx` itself.
@@ -993,7 +1041,10 @@ impl<'a> Runtime<'a> {
             }
             IR::NodeByIndexScan { node, index, query } => {
                 let child = pop_or_once(&mut children);
-                let record_cap = self.record_cap(idx);
+                let first = match query.as_ref() {
+                    IndexQuery::Range { key, .. } => self.first_keys_enough(idx, node, key),
+                    _ => None,
+                };
                 Ok(BatchOp::NodeByIndexScan(NodeByIndexScanOp::new(
                     self,
                     Box::new(child),
@@ -1001,7 +1052,7 @@ impl<'a> Runtime<'a> {
                     index,
                     query,
                     idx,
-                    record_cap,
+                    first,
                 )))
             }
             IR::EdgeByIndexScan {

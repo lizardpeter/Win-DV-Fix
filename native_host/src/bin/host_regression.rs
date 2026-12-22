@@ -33,7 +33,7 @@ fn scratch(label: &str) -> PathBuf {
 
 fn count(graph: &NativeGraph, q: &str) -> Result<String, String> {
     let out = graph.query(q)?;
-    Ok(out.rows.first().and_then(|r| r.first()).cloned().unwrap_or_default())
+    Ok(out.rows().first().and_then(|r| r.first()).cloned().unwrap_or_default())
 }
 
 fn check(name: &str, result: Result<(), String>, failures: &mut usize) {
@@ -356,7 +356,7 @@ fn readers_never_see_an_uncommitted_writes_index_entries() -> Result<(), String>
             while !stop.load(Ordering::Relaxed) {
                 // 999 is only ever written by queries that then fail.
                 match graph.query_read_only("MATCH (n:N) WHERE n.x = 999 RETURN count(n)") {
-                    Ok(out) if out.rows[0][0] == "Int(0)" => {}
+                    Ok(out) if out.rows()[0][0] == "Int(0)" => {}
                     Ok(_) | Err(_) => {
                         leaks.fetch_add(1, Ordering::Relaxed);
                     }
@@ -523,8 +523,8 @@ fn drop_then_create_index_survives_replay() -> Result<(), String> {
         return Err(format!("indexed lookup after replay returned {n}"));
     }
     let idx = g.query("CALL db.indexes() YIELD label RETURN count(label)")?;
-    if idx.rows.first().and_then(|r| r.first()).map(String::as_str) != Some("Int(1)") {
-        return Err(format!("index list after replay: {:?}", idx.rows));
+    if idx.rows().first().and_then(|r| r.first()).map(String::as_str) != Some("Int(1)") {
+        return Err(format!("index list after replay: {:?}", idx.rows()));
     }
     drop(g);
     drop(catalog);
@@ -547,7 +547,7 @@ fn dump_concurrent_with_readers_is_safe() -> Result<(), String> {
         readers.push(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match graph.query_read_only("MATCH (s:S)-[:R]->(t:T) RETURN count(*)") {
-                    Ok(out) if out.rows[0][0] == "Int(20000)" => {}
+                    Ok(out) if out.rows()[0][0] == "Int(20000)" => {}
                     _ => {
                         bad.fetch_add(1, Ordering::Relaxed);
                     }

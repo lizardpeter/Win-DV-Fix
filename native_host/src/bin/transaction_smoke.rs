@@ -13,7 +13,7 @@ use std::fs;
 
 fn count(g: &NativeGraph, cypher: &str) -> Result<String, String> {
     let out = g.query_read_only(cypher)?;
-    let v = out.rows.first().and_then(|r| r.first()).cloned().unwrap_or_default();
+    let v = out.rows().first().and_then(|r| r.first()).cloned().unwrap_or_default();
     // rows are debug-formatted values ("Int(3)"): keep the inner value
     Ok(v.strip_prefix("Int(").and_then(|x| x.strip_suffix(')')).map(str::to_string).unwrap_or(v))
 }
@@ -43,7 +43,7 @@ fn main() -> Result<(), String> {
             "MATCH (c:Claim {cid:'s1'})-[:HEAD]->(v:Ver) RETURN v.vid",
         ])).map_err(|(i, e)| format!("committed transaction failed at {i}: {e}"))?;
         check(out.len() == 3, "three outputs")?;
-        check(out[2].rows.first().is_some_and(|r| r[0].contains("s1.v1")), "a read inside sees the transaction's writes")?;
+        check(out[2].rows().first().is_some_and(|r| r[0].contains("s1.v1")), "a read inside sees the transaction's writes")?;
         let seen = count(&g, "MATCH (c:Claim)-[:HEAD]->(v:Ver) RETURN count(v)")?;
         let claims = count(&g, "MATCH (c:Claim) RETURN count(c)")?;
         check(seen == "1", &format!("committed writes visible (HEAD count {seen:?}, claims {claims:?})"))?;
@@ -95,7 +95,7 @@ fn main() -> Result<(), String> {
         // snapshot reads: several reads of one committed version; a write inside is refused and changes nothing
         let snap = g.snapshot_read(&s(&["MATCH (c:Claim) RETURN count(c)", "MATCH (c:Claim)-[:HEAD]->(v:Ver) RETURN count(v)"]))
             .map_err(|(i, e)| format!("snapshot read failed at {i}: {e}"))?;
-        check(snap.len() == 2 && snap[1].rows.first().is_some_and(|r| r[0].contains('1')), "snapshot read returns both results")?;
+        check(snap.len() == 2 && snap[1].rows().first().is_some_and(|r| r[0].contains('1')), "snapshot read returns both results")?;
         let r = g.snapshot_read(&s(&["MATCH (c:Claim) RETURN count(c)", "CREATE (:Claim {cid:'w1'})"]));
         check(matches!(r, Err((1, ref e)) if e.contains("write")), "a write inside a snapshot read is refused")?;
         check(count(&g, "MATCH (c:Claim {cid:'w1'}) RETURN count(c)")? == "0", "the refused write wrote nothing")?;
@@ -106,7 +106,7 @@ fn main() -> Result<(), String> {
             std::thread::scope(|sc| -> Result<(), String> {
                 let reader = sc.spawn(|| {
                     let qs: Vec<String> = (0..200).map(|_| "MATCH (n:Tmp) RETURN count(n)".to_string()).collect();
-                    g2.snapshot_read(&qs).map(|outs| outs.iter().map(|o| o.rows[0][0].clone()).collect::<std::collections::BTreeSet<_>>())
+                    g2.snapshot_read(&qs).map(|outs| outs.iter().map(|o| o.rows()[0][0].clone()).collect::<std::collections::BTreeSet<_>>())
                 });
                 for k in 0..20 {
                     g2.query(&format!("CREATE (:Tmp {{k:{k}}})"))?;
@@ -185,7 +185,7 @@ fn main() -> Result<(), String> {
                         } else {
                             g2.snapshot_read(&s(&["MATCH (n:Idx2 {k: 0}) RETURN n.k, labels(n)"])).map_err(|(_, e)| e)?.remove(0)
                         };
-                        for row in &out.rows {
+                        for row in &out.rows() {
                             if row[0] != "Int(0)" || !row[1].contains("Idx2") {
                                 bad.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             }

@@ -15,10 +15,10 @@ fn main() -> Result<(), String> {
     let graph = NativeGraph::new("native-smoke");
 
     let ret = graph.query("RETURN 1 AS value")?;
-    if ret.rows.len() != 1 || ret.rows[0].len() != 1 {
-        return Err(format!("RETURN smoke shape mismatch: {:?}", ret.rows));
+    if ret.rows().len() != 1 || ret.rows()[0].len() != 1 {
+        return Err(format!("RETURN smoke shape mismatch: {:?}", ret.rows()));
     }
-    require_contains(&ret.rows[0][0], "1", "RETURN smoke")?;
+    require_contains(&ret.rows()[0][0], "1", "RETURN smoke")?;
 
     let created = graph.query("CREATE (:Test {x: 123, name: 'windows-native'})")?;
     if created.stats.nodes_created != 1 {
@@ -29,11 +29,11 @@ fn main() -> Result<(), String> {
     }
 
     let matched = graph.query("MATCH (n:Test) RETURN n.x AS x, n.name AS name")?;
-    if matched.rows.len() != 1 || matched.rows[0].len() != 2 {
-        return Err(format!("MATCH smoke shape mismatch: {:?}", matched.rows));
+    if matched.rows().len() != 1 || matched.rows()[0].len() != 2 {
+        return Err(format!("MATCH smoke shape mismatch: {:?}", matched.rows()));
     }
-    require_contains(&matched.rows[0][0], "123", "MATCH integer")?;
-    require_contains(&matched.rows[0][1], "windows-native", "MATCH string")?;
+    require_contains(&matched.rows()[0][0], "123", "MATCH integer")?;
+    require_contains(&matched.rows()[0][1], "windows-native", "MATCH string")?;
 
     let rel = graph.query(
         "CREATE (:A {id: 1})-[:LINKS_TO {weight: 7}]->(:B {id: 2})"
@@ -45,12 +45,12 @@ fn main() -> Result<(), String> {
     let traversed = graph.query(
         "MATCH (a:A)-[r:LINKS_TO]->(b:B) RETURN a.id AS a, r.weight AS w, b.id AS b"
     )?;
-    if traversed.rows.len() != 1 || traversed.rows[0].len() != 3 {
-        return Err(format!("relationship MATCH smoke shape mismatch: {:?}", traversed.rows));
+    if traversed.rows().len() != 1 || traversed.rows()[0].len() != 3 {
+        return Err(format!("relationship MATCH smoke shape mismatch: {:?}", traversed.rows()));
     }
-    require_contains(&traversed.rows[0][0], "1", "relationship source")?;
-    require_contains(&traversed.rows[0][1], "7", "relationship property")?;
-    require_contains(&traversed.rows[0][2], "2", "relationship destination")?;
+    require_contains(&traversed.rows()[0][0], "1", "relationship source")?;
+    require_contains(&traversed.rows()[0][1], "7", "relationship property")?;
+    require_contains(&traversed.rows()[0][2], "2", "relationship destination")?;
 
     let mut native_idx = NativeNumericRangeIndex::new();
     native_idx.upsert(101, [10.0])?;
@@ -198,11 +198,11 @@ fn main() -> Result<(), String> {
         let out = recovered.query(
             "MATCH (n:Persist {id: 9001}) RETURN n.value AS value, n.name AS name"
         )?;
-        if out.rows.len() != 1 || out.rows[0].len() != 2 {
-            return Err(format!("WAL recovery shape mismatch: {:?}", out.rows));
+        if out.rows().len() != 1 || out.rows()[0].len() != 2 {
+            return Err(format!("WAL recovery shape mismatch: {:?}", out.rows()));
         }
-        require_contains(&out.rows[0][0], "222", "WAL recovered property")?;
-        require_contains(&out.rows[0][1], "durable", "WAL recovered string")?;
+        require_contains(&out.rows()[0][0], "222", "WAL recovered property")?;
+        require_contains(&out.rows()[0][1], "durable", "WAL recovered string")?;
     }
 
     // Simulate a crash in the middle of appending the next frame. Startup must
@@ -223,10 +223,10 @@ fn main() -> Result<(), String> {
         let out = repaired.query(
             "MATCH (n:Persist {id: 9001}) RETURN n.value AS value"
         )?;
-        if out.rows.len() != 1 {
-            return Err(format!("torn-tail WAL recovery mismatch: {:?}", out.rows));
+        if out.rows().len() != 1 {
+            return Err(format!("torn-tail WAL recovery mismatch: {:?}", out.rows()));
         }
-        require_contains(&out.rows[0][0], "222", "torn-tail recovered property")?;
+        require_contains(&out.rows()[0][0], "222", "torn-tail recovered property")?;
     }
 
     fs::remove_file(&wal_path)

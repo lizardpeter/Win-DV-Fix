@@ -22,6 +22,7 @@ prejit_harvest = []
 
 [dependencies]
 usearch = "2.26.2"
+imbl = "7.1"
 ahash = "0.8"
 arc-swap = "1"
 atomic_refcell = "0.1.14"

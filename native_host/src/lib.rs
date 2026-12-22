@@ -3,6 +3,7 @@
 pub mod api;
 pub mod bulk;
 pub mod browser;
+mod client;
 pub mod dashboard;
 pub mod diagnostics;
 pub mod file_import;

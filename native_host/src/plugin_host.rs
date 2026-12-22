@@ -567,6 +567,7 @@ impl PluginHost {
         input: &JsonValue,
         timeout_ms: Option<u64>,
     ) -> Result<CallResult, String> {
+        let _shared = crate::client::work_for_all();
         let loaded = self.plugins.lock().get(plugin).cloned().ok_or_else(|| format!("no plug-in named {plugin}"))?;
         if !loaded.info.functions.iter().any(|f| f == function) {
             return Err(format!("plug-in {plugin} has no function {function} (it has: {})", loaded.info.functions.join(", ")));

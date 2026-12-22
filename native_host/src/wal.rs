@@ -188,9 +188,11 @@ impl Wal {
             }
             tail.sync_all().map_err(|e| at("sync", e))?;
         }
+        // Durable, not only atomic: writes acknowledged from now on are in the new file, and a power cut that undid the rename
+        // would bring back the old one without them.
         // Windows does not replace a file that is open: this handle moves to the new file for the moment of the rename
         state.file = File::open(&tail_path).map_err(|e| at("open", e))?;
-        let renamed = std::fs::rename(&tail_path, &self.path).map_err(|e| at("replace", e));
+        let renamed = crate::snapshot::durable_rename(&tail_path, &self.path).map_err(|e| at("replace", e));
         // whichever file has the name now is the log
         state.file = open_log(&self.path)?;
         renamed?;

@@ -34,7 +34,14 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 100;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
-const MAX_API_CONNECTIONS: usize = 256;
+/// connections served at once. The next few are answered, not dropped: with what an operator needs to see why the server is
+/// full (`always_answered`), or that it is busy. Past those the listener stops accepting until one ends, and a client waits
+/// in the system's queue. A full server used to close the connection without a word, which a client sees as a reset.
+const MAX_API_CONNECTIONS: usize = 512;
+const EXTRA_API_CONNECTIONS: usize = 64;
+/// how long, and how much, of a request that was refused before it was read is still taken in, so the refusal arrives
+const DRAIN_FOR: Duration = Duration::from_secs(10);
+const DRAIN_BYTES: usize = 96 * 1024 * 1024;
 const API_IO_TIMEOUT_SECS: u64 = 30;
 const AUTH_FAILURE_WINDOW_SECS: u64 = 5 * 60;
 const AUTH_BLOCK_SECS: u64 = 15 * 60;
@@ -298,12 +305,10 @@ pub fn serve_api(config: ApiConfig, catalog: Arc<GraphCatalog>) -> Result<(), St
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                let previous = active_connections.fetch_add(1, Ordering::AcqRel);
-                if previous >= MAX_API_CONNECTIONS {
-                    active_connections.fetch_sub(1, Ordering::Release);
-                    drop(stream);
-                    continue;
+                while active_connections.load(Ordering::Acquire) >= MAX_API_CONNECTIONS + EXTRA_API_CONNECTIONS {
+                    thread::sleep(Duration::from_millis(5));
                 }
+                let full = active_connections.fetch_add(1, Ordering::AcqRel) >= MAX_API_CONNECTIONS;
 
                 let permit = ConnectionPermit(Arc::clone(&active_connections));
                 let catalog = Arc::clone(&catalog);
@@ -312,6 +317,7 @@ pub fn serve_api(config: ApiConfig, catalog: Arc<GraphCatalog>) -> Result<(), St
                 let auth_throttle = Arc::clone(&auth_throttle);
                 thread::spawn(move || {
                     let _permit = permit;
+                    let _working = crate::client::work_for(&stream);
                     let peer = stream.peer_addr().ok();
                     let timeout = Some(Duration::from_secs(API_IO_TIMEOUT_SECS));
                     let result = stream
@@ -337,6 +343,7 @@ pub fn serve_api(config: ApiConfig, catalog: Arc<GraphCatalog>) -> Result<(), St
                                     &config,
                                     peer.map(|value| value.ip()),
                                     &auth_throttle,
+                                    full,
                                 )
                             } else {
                                 handle_http_connection(
@@ -345,6 +352,7 @@ pub fn serve_api(config: ApiConfig, catalog: Arc<GraphCatalog>) -> Result<(), St
                                     &config,
                                     peer.map(|value| value.ip()),
                                     &auth_throttle,
+                                    full,
                                 )
                             }
                         });
@@ -367,9 +375,20 @@ fn handle_http_connection<S: Read + Write>(
     config: &ApiConfig,
     peer_ip: Option<IpAddr>,
     auth_throttle: &AuthThrottle,
+    full: bool,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(io);
-    let request = read_http_request_with(&mut reader, Some(config))?;
+    let request = match read_http_request_with(&mut reader, Some(config)) {
+        Ok(request) => request,
+        // the client went away or never spoke: there is nobody to answer
+        Err(err) if err.starts_with("read ") || err.starts_with("HTTP client closed") => return Err(err),
+        Err(err) => {
+            write_http_response(reader.get_mut(), unread_request_response(&err)).map_err(|e| format!("write refusal ({err}): {e}"))?;
+            reader.get_mut().flush().map_err(|e| format!("flush refusal ({err}): {e}"))?;
+            drain(&mut reader);
+            return Err(err);
+        }
+    };
 
     let health_request = request.method == "GET"
         && request
@@ -385,8 +404,15 @@ fn handle_http_connection<S: Read + Write>(
             "too_many_auth_failures",
             "too many failed authentication attempts from this address; retry later",
         )
+    } else if full && !always_answered(&request) {
+        error_response(503, "busy", &format!("the server is serving {MAX_API_CONNECTIONS} connections; try again shortly (GET /v1/running shows what runs)"))
     } else {
-        route_http(request, catalog, config)
+        // a fault in one request ends that request with an answer, not its connection without one
+        let what = format!("{} {}", request.method, request.target.split_once('?').map_or(request.target.as_str(), |(path, _)| path));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route_http(request, catalog, config))).unwrap_or_else(|_| {
+            eprintln!("ChatGPT API: {what} failed inside the server (see the message above)");
+            error_response(500, "internal_error", "the server hit an internal fault answering this request; its log has the details")
+        })
     };
 
     if response.status == 401 || response.auth_failure {
@@ -401,6 +427,32 @@ fn handle_http_connection<S: Read + Write>(
         .get_mut()
         .flush()
         .map_err(|e| format!("flush ChatGPT API response: {e}"))
+}
+
+/// what is served even when the server is full: whether it is alive, what is running, and stopping something
+fn always_answered(request: &HttpRequest) -> bool {
+    let path = request.target.split_once('?').map_or(request.target.as_str(), |(path, _)| path);
+    matches!(path, "/healthz" | "/v1/running" | "/v1/cancel")
+}
+
+/// the answer to a request that could not be read
+fn unread_request_response(err: &str) -> HttpResponse {
+    match err {
+        e if e.starts_with("request body exceeds") || (e.contains("body") && e.contains("exceed")) => error_response(413, "body_too_large", e),
+        e => error_response(400, "bad_request", e),
+    }
+}
+
+/// Take in what the client is still sending, within bounds. Closing a socket with unread data in it resets the connection,
+/// and the client loses the answer that was already written.
+fn drain<R: Read>(reader: &mut R) {
+    let (until, mut left, mut buf) = (Instant::now() + DRAIN_FOR, DRAIN_BYTES, vec![0u8; 64 * 1024]);
+    while left > 0 && Instant::now() < until {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => left = left.saturating_sub(n),
+        }
+    }
 }
 
 pub(crate) struct HttpRequest {
@@ -2107,5 +2159,45 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains(&format!("exceeds {MAX_PLUGIN_BODY_BYTES} bytes")), "{err}");
+    }
+
+    /// a client's side of a connection: what it sends, and what it was answered
+    struct Wire(std::io::Cursor<Vec<u8>>, Vec<u8>);
+    impl Read for Wire {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Write for Wire {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.1.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// no request that was sent goes without an answer: too large, malformed, or while the server is full
+    #[test]
+    fn every_request_is_answered() {
+        crate::init_engine_for_tests();
+        let dir = std::env::temp_dir().join(format!("fdb-answered-{}", std::process::id()));
+        let catalog = GraphCatalog::open(&dir).expect("catalog");
+        let config = ApiConfig { read_write_token: Some("rw-secret".to_string()), ..ApiConfig::default() };
+        let send = |raw: String, full: bool| -> (String, bool) {
+            let mut wire = Wire(std::io::Cursor::new(raw.into_bytes()), vec![]);
+            let _ = handle_http_connection(&mut wire, &catalog, &config, None, &AuthThrottle::default(), full);
+            let all_taken = wire.0.position() as usize == wire.0.get_ref().len();
+            (String::from_utf8(wire.1).unwrap().lines().next().unwrap_or("").to_string(), all_taken)
+        };
+        let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer rw-secret\r\n\r\n");
+        let big = format!("POST /v1/query HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}", MAX_BODY_BYTES + 9, "x".repeat(MAX_BODY_BYTES + 9));
+        assert_eq!(send(big, false), ("HTTP/1.1 413 Payload Too Large".to_string(), true), "and what it was sending is taken in");
+        assert_eq!(send("GET / HTTP/9.9\r\n\r\n".into(), false).0, "HTTP/1.1 400 Bad Request");
+        assert_eq!(send(get("/v1/graphs"), true).0, "HTTP/1.1 503 Service Unavailable");
+        assert_eq!(send(get("/v1/running"), true).0, "HTTP/1.1 200 OK", "a full server still says what it is doing");
+        assert_eq!(send(String::new(), false).0, "", "nobody spoke: nobody is answered");
+        drop(catalog);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1433,10 +1433,15 @@ pub fn serve_with_catalog(
     let active_connections = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => {
+            Ok(mut stream) => {
                 let previous = active_connections.fetch_add(1, Ordering::AcqRel);
                 if previous >= MAX_RESP_CONNECTIONS {
                     active_connections.fetch_sub(1, Ordering::Release);
+                    if tls.is_none() {
+                        // in the words Redis clients know
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let _ = stream.write_all(b"-ERR max number of clients reached\r\n");
+                    }
                     drop(stream);
                     continue;
                 }

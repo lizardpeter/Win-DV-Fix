@@ -66,8 +66,23 @@ once it has been idle for a while and when the server stops, and put back when i
 plug-in build and one graph; another build, a deleted graph or a restored one drops it. The plug-in checks for itself what was
 written since (kweb: the write stamps).
 
+## Every connection is answered
+
+A full server (256 connections) closed new ones without a word, and a request refused before its body was read (too large)
+was closed with data still arriving; the client saw "connection reset" both times. Now up to 512 are served; past that a
+request gets `503 busy`, except `/healthz`, `/v1/running` and `/v1/cancel`, which are always served; a refused body is
+taken in (at most 96 MB, 10 s) so the refusal arrives; and a fault inside one request is a `500`, not a closed connection.
+
+A waiting query is woken when it is its turn, by the query that ends. Every waiter used to wake each time one ended and count
+the processors again under the scheduler's lock: 300 connections at once took minutes on Linux, and now take about a second.
+
+## A read whose client has left is stopped
+
+Within about half a second (`native_host/src/client.rs`). It used to run on to its deadline. A write finishes, and so does a
+plug-in call. HTTP only: a query over the Redis protocol still runs to its end or its deadline. A client that closes only its
+sending half counts as gone, as in most HTTP servers.
+
 ## Not changed
 
 - Writes to one graph still run one after another.
 - A database call made from inside a plug-in call is bounded by the default deadlines above, not by the plug-in call's own.
-- A client that disconnects does not cancel its query.
